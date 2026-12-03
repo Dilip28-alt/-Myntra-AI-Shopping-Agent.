@@ -1,0 +1,473 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Bot,
+  CheckCircle2,
+  Loader2,
+  Send,
+  Sparkles,
+  User,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { api, formatINR } from './api/client';
+import CartSidebar from './components/CartSidebar';
+import Navbar from './components/Navbar';
+import OrderConfirmationCard from './components/OrderConfirmationCard';
+import OrdersPanel from './components/OrdersPanel';
+import ProductCard from './components/ProductCard';
+import ProductDetailModal from './components/ProductDetailModal';
+
+const QUICK_PROMPTS = [
+  'I need a black formal shirt under 1500.',
+  'Show me blue jeans in size 32 under 2500.',
+  'Show my cart.',
+  'Show my orders.',
+];
+
+const WELCOME_MESSAGE = {
+  id: 'welcome',
+  role: 'assistant',
+  text:
+    "Hi! I'm your Myntra AI Shopping Assistant. Tell me what you're looking for (category, colour, size, or budget), and I'll search our live PostgreSQL catalog, show real stock, manage your bag, and help you place or track orders safely.",
+  products: [],
+  toolCalls: [],
+};
+
+export default function App() {
+  const [customer, setCustomer] = useState(null);
+  const [sessionId, setSessionId] = useState(null);
+  const [messages, setMessages] = useState([WELCOME_MESSAGE]);
+  const [input, setInput] = useState('');
+  const [sending, setSending] = useState(false);
+
+  const [cart, setCart] = useState(null);
+  const [orders, setOrders] = useState([]);
+  const [loadingOrders, setLoadingOrders] = useState(false);
+  const [pendingCheckout, setPendingCheckout] = useState(null);
+  const [activeTab, setActiveTab] = useState('bag'); // 'bag' | 'orders'
+
+  const [detailProduct, setDetailProduct] = useState(null);
+  const [addingKey, setAddingKey] = useState(null);
+  const [checkingOut, setCheckingOut] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState(null);
+
+  const chatBottomRef = useRef(null);
+
+  // Load authenticated dev customer, cart, pending checkout, and orders on mount
+  useEffect(() => {
+    async function bootstrap() {
+      try {
+        const [meData, cartData, pendingData, ordersData] = await Promise.all([
+          api.getMe(),
+          api.getCart(),
+          api.getPendingCheckout(),
+          api.getMyOrders(),
+        ]);
+        setCustomer(meData);
+        setCart(cartData);
+        setPendingCheckout(pendingData);
+        setOrders(ordersData.orders || []);
+      } catch (err) {
+        setError(
+          `Could not connect to FastAPI backend: ${err.message}. Make sure uvicorn is running on port 8000.`
+        );
+      }
+    }
+    bootstrap();
+  }, []);
+
+  useEffect(() => {
+    chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, sending]);
+
+  async function refreshOrders() {
+    setLoadingOrders(true);
+    try {
+      const data = await api.getMyOrders();
+      setOrders(data.orders || []);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoadingOrders(false);
+    }
+  }
+
+  async function handleSendMessage(customText) {
+    const text = (customText ?? input).trim();
+    if (!text || sending) return;
+
+    setError(null);
+    setInput('');
+    const userMsg = { id: `u-${Date.now()}`, role: 'user', text };
+    setMessages((prev) => [...prev, userMsg]);
+    setSending(true);
+
+    try {
+      const res = await api.sendChat(text, sessionId);
+      setSessionId(res.session_id);
+
+      const botMsg = {
+        id: `a-${Date.now()}`,
+        role: 'assistant',
+        text: res.reply,
+        toolCalls: res.tool_calls_made || [],
+        products: res.products || [],
+        selectedProduct: res.selected_product || null,
+        pendingCheckout: res.pending_checkout || null,
+        placedOrder: res.placed_order || null,
+      };
+      setMessages((prev) => [...prev, botMsg]);
+
+      if (res.cart) setCart(res.cart);
+      setPendingCheckout(res.pending_checkout || null);
+      if (res.placed_order) {
+        refreshOrders();
+      }
+    } catch (err) {
+      setError(err.message);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `err-${Date.now()}`,
+          role: 'assistant',
+          text: `Sorry, I ran into an error: ${err.message}`,
+          isError: true,
+        },
+      ]);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function handleViewDetails(productId) {
+    setError(null);
+    try {
+      const data = await api.getProduct(productId);
+      setDetailProduct(data);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleAddToCart(productId, size, quantity = 1) {
+    setError(null);
+    const key = `${productId}-${size}`;
+    setAddingKey(key);
+    try {
+      const updatedCart = await api.addToCart(productId, size, quantity);
+      setCart(updatedCart);
+      setPendingCheckout(null); // Backend cancels stale pending checkout when cart changes
+      setActiveTab('bag');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setAddingKey(null);
+    }
+  }
+
+  async function handleRemoveCartItem(cartItemId) {
+    setError(null);
+    try {
+      const updatedCart = await api.removeCartItem(cartItemId);
+      setCart(updatedCart);
+      setPendingCheckout(null);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleInitiateCheckout() {
+    setError(null);
+    setCheckingOut(true);
+    try {
+      const summary = await api.initiateCheckout();
+      setPendingCheckout(summary);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setCheckingOut(false);
+    }
+  }
+
+  async function handleConfirmAndPlaceOrder(confirmationToken) {
+    setError(null);
+    setConfirming(true);
+    try {
+      await api.confirmCheckout(confirmationToken);
+      const placed = await api.placeOrder();
+      setPendingCheckout(null);
+
+      const [updatedCart, updatedOrders] = await Promise.all([
+        api.getCart(),
+        api.getMyOrders(),
+      ]);
+      setCart(updatedCart);
+      setOrders(updatedOrders.orders || []);
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `order-${Date.now()}`,
+          role: 'assistant',
+          text: `Your order #${placed.order_id} has been confirmed and placed for ${formatINR(
+            placed.total
+          )}!`,
+          placedOrder: placed,
+        },
+      ]);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setConfirming(false);
+    }
+  }
+
+  async function handleResetChat() {
+    if (sessionId) {
+      await api.clearChat(sessionId).catch(() => {});
+    }
+    setSessionId(null);
+    setMessages([WELCOME_MESSAGE]);
+    setError(null);
+  }
+
+  return (
+    <div className="flex min-h-screen flex-col bg-myntra-surface">
+      <Navbar
+        customer={customer}
+        cartCount={cart?.total_quantity || 0}
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        onResetChat={handleResetChat}
+      />
+
+      {/* Global Error Banner */}
+      {error && (
+        <div className="mx-auto mt-3 w-full max-w-7xl px-4 sm:px-6">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-semibold text-red-700">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>{error}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              className="rounded p-0.5 hover:bg-red-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Responsive Workspace */}
+      <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-4 p-4 sm:px-6 lg:grid-cols-12">
+        {/* Left/Center: AI Chat Studio */}
+        <section className="flex h-[calc(100vh-110px)] flex-col overflow-hidden rounded-2xl border border-myntra-border bg-white shadow-sm lg:col-span-8">
+          {/* Quick Prompts Bar */}
+          <div className="flex flex-wrap items-center gap-2 border-b border-myntra-border bg-myntra-surface/60 px-4 py-2.5">
+            <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-myntra-muted">
+              <Sparkles className="h-3.5 w-3.5 text-myntra-pink" />
+              Try asking:
+            </span>
+            {QUICK_PROMPTS.map((prompt) => (
+              <button
+                key={prompt}
+                type="button"
+                disabled={sending}
+                onClick={() => handleSendMessage(prompt)}
+                className="rounded-full border border-myntra-border bg-white px-3 py-1 text-xs font-medium text-myntra-ink transition hover:border-myntra-pink hover:text-myntra-pink disabled:opacity-50"
+              >
+                {prompt}
+              </button>
+            ))}
+          </div>
+
+          {/* Chat Messages Stream */}
+          <div className="thin-scrollbar flex-1 space-y-5 overflow-y-auto p-4 sm:p-5">
+            {messages.map((msg) => {
+              const isUser = msg.role === 'user';
+              return (
+                <div
+                  key={msg.id}
+                  className={`flex gap-3 ${isUser ? 'justify-end' : 'justify-start'}`}
+                >
+                  {!isUser && (
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-myntra-blush text-myntra-pink">
+                      <Bot className="h-4 w-4" />
+                    </div>
+                  )}
+
+                  <div
+                    className={`max-w-[92%] space-y-3 sm:max-w-[85%] ${
+                      isUser ? 'items-end' : 'items-start'
+                    }`}
+                  >
+                    {/* Message Text Bubble */}
+                    <div
+                      className={`whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                        isUser
+                          ? 'rounded-tr-sm bg-myntra-pink text-white shadow-sm'
+                          : msg.isError
+                          ? 'rounded-tl-sm border border-red-200 bg-red-50 text-red-700'
+                          : 'rounded-tl-sm border border-myntra-border bg-myntra-surface/70 text-myntra-ink'
+                      }`}
+                    >
+                      {msg.text}
+                    </div>
+
+                    {/* Tool-Call Transparency Pills (Helpful for Project Reviews!) */}
+                    {!isUser && msg.toolCalls && msg.toolCalls.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {msg.toolCalls.map((tool, i) => (
+                          <span
+                            key={`${tool}-${i}`}
+                            className="inline-flex items-center gap-1 rounded-md border border-myntra-border bg-white px-2 py-0.5 text-[10px] font-semibold text-myntra-muted"
+                          >
+                            <Wrench className="h-2.5 w-2.5 text-myntra-pink" />
+                            {tool}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Inline Product Search Result Cards */}
+                    {msg.products && msg.products.length > 0 && (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        {msg.products.map((product) => (
+                          <ProductCard
+                            key={product.product_id}
+                            product={product}
+                            onViewDetails={handleViewDetails}
+                            onAddToCart={handleAddToCart}
+                            addingKey={addingKey}
+                          />
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Inline Single Product Detail Card */}
+                    {msg.selectedProduct && (
+                      <div className="max-w-sm">
+                        <ProductCard
+                          product={msg.selectedProduct}
+                          onViewDetails={handleViewDetails}
+                          onAddToCart={handleAddToCart}
+                          addingKey={addingKey}
+                        />
+                      </div>
+                    )}
+
+                    {/* Inline Pending Order Confirmation Card */}
+                    {msg.pendingCheckout && !msg.placedOrder && (
+                      <OrderConfirmationCard
+                        pendingCheckout={msg.pendingCheckout}
+                        onConfirmAndPlace={handleConfirmAndPlaceOrder}
+                        confirming={confirming}
+                      />
+                    )}
+
+                    {/* Inline Order Placed Success Receipt */}
+                    {msg.placedOrder && (
+                      <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
+                        <div className="flex items-center gap-2 font-extrabold text-emerald-800">
+                          <CheckCircle2 className="h-4 w-4" />
+                          Order #{msg.placedOrder.order_id} Confirmed!
+                        </div>
+                        <p className="mt-1">
+                          Total Paid: <strong>{formatINR(msg.placedOrder.total)}</strong> • Status:{' '}
+                          <strong>{msg.placedOrder.status}</strong>
+                        </p>
+                        <p className="mt-0.5 text-emerald-800/80">
+                          Delivering to: {msg.placedOrder.delivery_address}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+
+                  {isUser && (
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-myntra-ink text-white">
+                      <User className="h-4 w-4" />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {sending && (
+              <div className="flex items-center gap-3">
+                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-myntra-blush text-myntra-pink">
+                  <Bot className="h-4 w-4" />
+                </div>
+                <div className="inline-flex items-center gap-2 rounded-2xl border border-myntra-border bg-myntra-surface px-4 py-2.5 text-xs font-semibold text-myntra-muted">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-myntra-pink" />
+                  Checking live catalog &amp; stock...
+                </div>
+              </div>
+            )}
+            <div ref={chatBottomRef} />
+          </div>
+
+          {/* Message Input Bar */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleSendMessage();
+            }}
+            className="border-t border-myntra-border bg-white p-3 sm:p-4"
+          >
+            <div className="flex items-center gap-2 rounded-xl border border-myntra-border bg-myntra-surface/60 px-3 py-2 focus-within:border-myntra-pink focus-within:bg-white">
+              <input
+                type="text"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                disabled={sending}
+                placeholder='Ask e.g. "I need a black formal shirt, size 40, under 1500 rupees"'
+                className="flex-1 bg-transparent text-sm text-myntra-ink placeholder:text-myntra-muted focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={sending || !input.trim()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-myntra-pink px-4 py-2 text-xs font-extrabold text-white transition hover:bg-myntra-pinkDark disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                Send
+              </button>
+            </div>
+          </form>
+        </section>
+
+        {/* Right Sidebar: Shopping Bag / Orders */}
+        <aside className="flex h-[calc(100vh-110px)] flex-col overflow-hidden rounded-2xl border border-myntra-border bg-white shadow-sm lg:col-span-4">
+          {activeTab === 'bag' ? (
+            <CartSidebar
+              cart={cart}
+              pendingCheckout={pendingCheckout}
+              onRemoveItem={handleRemoveCartItem}
+              onInitiateCheckout={handleInitiateCheckout}
+              onConfirmAndPlace={handleConfirmAndPlaceOrder}
+              checkingOut={checkingOut}
+              confirming={confirming}
+            />
+          ) : (
+            <OrdersPanel
+              orders={orders}
+              onRefresh={refreshOrders}
+              loading={loadingOrders}
+            />
+          )}
+        </aside>
+      </main>
+
+      {/* Product Detail Modal */}
+      <ProductDetailModal
+        product={detailProduct}
+        onClose={() => setDetailProduct(null)}
+        onAddToCart={handleAddToCart}
+        addingKey={addingKey}
+      />
+    </div>
+  );
+}
