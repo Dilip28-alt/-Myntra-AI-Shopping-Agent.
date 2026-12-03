@@ -1,0 +1,333 @@
+# Myntra AI Shopping Agent
+
+An AI-powered natural-language fashion shopping assistant inspired by Myntra. Customers can chat naturally (for example, *"I need a black formal shirt, size 40, under 1500 rupees"*), search real products stored in PostgreSQL, inspect available sizes and live stock, manage their shopping cart, place orders with explicit backend-verified confirmation, track orders, and check return eligibility.
+
+> **Core Safety Principle:** The AI agent never invents products, prices, sizes, or stock, and never executes raw SQL. All shopping operations go through validated backend Python tools backed by PostgreSQL transactions and ownership checks.
+
+---
+
+## Development Roadmap (Phase 1: Day 1 – Day 3)
+
+| Day | Scope | Status |
+| :--- | :--- | :--- |
+| **Day 1** | PostgreSQL Database Schema, SQLAlchemy Models, Initialization & Seed Script (100+ products, 20+ customers, 40+ orders), Verification Tests | Completed |
+| **Day 2** | Modular FastAPI Backend, 8 Authenticated Shopping Tools, Stock-Safe Checkout with Explicit Confirmation, API Endpoints & Tests | Completed |
+| **Day 3** | Gemini AI Agent with Tool Calling, Conversational Memory, Myntra-Inspired React + Vite + Tailwind CSS Chat UI, End-to-End Tests | Completed |
+
+---
+
+## Technology Stack
+
+| Layer | Technologies |
+| :--- | :--- |
+| **Frontend** | React, Vite, Tailwind CSS |
+| **Backend** | Python 3.12+, FastAPI, SQLAlchemy 2.0, Pydantic v2 |
+| **Database** | PostgreSQL (Local PostgreSQL or Supabase PostgreSQL) |
+| **AI Model & SDK** | Google Gemini API (`google-genai` SDK) with Function/Tool Calling |
+| **Testing** | Pytest |
+
+---
+
+## AI Model Selection
+
+Before choosing the AI model, the official Google Gemini API model catalog (`ai.google.dev/gemini-api/docs/models` and live `client.models.list()`) was verified for currently supported stable models with native function/tool calling.
+
+- **Selected Model ID:** `gemini-3.5-flash-lite`
+- **Provider / SDK:** Google Gemini API (`google-genai` Python SDK)
+- **Why this model?**
+  - Verified live via `client.models.list()` and directly recommended by Google's Gemini API for new applications.
+  - Native support for multi-turn **function/tool calling** (including `AUTO` / `ANY` modes and parallel tool calls).
+  - High reliability, low latency, and cost-efficient for interactive multi-turn shopping conversations.
+- **Configuration:** Stored in `.env` as `GEMINI_MODEL=gemini-3.5-flash-lite` (never hardcoded). API credentials are loaded strictly via `GEMINI_API_KEY` from environment variables.
+- **Alternative Verified Supported Models:** `gemini-3.5-flash` or `gemini-3.1-flash-lite` can be swapped in via `.env` without code changes.
+
+---
+
+## Complete PostgreSQL Database Schema
+
+All tables live in PostgreSQL with strict primary keys, foreign keys, `UNIQUE` constraints, `CHECK` constraints, and query indexes.
+
+### 1. `products`
+Stores master product catalog details (size-specific inventory is stored separately in `product_variants`).
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `product_id` | `SERIAL` | `PRIMARY KEY` | Unique product identifier |
+| `name` | `VARCHAR(200)` | `NOT NULL` | Product display title |
+| `brand` | `VARCHAR(100)` | `NOT NULL` | Fashion brand name (e.g., Roadster, Louis Philippe, Nike) |
+| `category` | `VARCHAR(50)` | `NOT NULL`, `CHECK` in 6 categories | `Shirts`, `T-Shirts`, `Jeans`, `Shoes`, `Dresses`, `Accessories` |
+| `price` | `NUMERIC(10, 2)` | `NOT NULL`, `CHECK (price > 0)` | Official selling price in INR (₹) |
+| `colour` | `VARCHAR(50)` | `NOT NULL` | Primary product colour |
+| `description` | `TEXT` | `NOT NULL` | Detailed product description |
+| `image_url` | `VARCHAR(500)` | `NULL` | Product image URL for UI cards (Day 3) |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | Record creation timestamp |
+
+**Indexes:** `idx_products_category`, `idx_products_colour`, `idx_products_brand`, `idx_products_price`, `idx_products_category_colour_price`
+
+---
+
+### 2. `product_variants`
+Tracks stock separately for every size of every product.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `variant_id` | `SERIAL` | `PRIMARY KEY` | Unique variant identifier |
+| `product_id` | `INTEGER` | `NOT NULL`, `FK -> products(product_id) ON DELETE CASCADE` | Parent product |
+| `size` | `VARCHAR(20)` | `NOT NULL` | Size label (e.g., `38`, `40`, `M`, `L`, `UK 8`, `One Size`) |
+| `stock` | `INTEGER` | `NOT NULL DEFAULT 0`, `CHECK (stock >= 0)` | Available units (negative stock impossible at DB level) |
+
+**Constraints & Indexes:** `UNIQUE (product_id, size)`, `idx_product_variants_product_id`, `idx_product_variants_size`
+
+---
+
+### 3. `customers`
+Stores registered shoppers and their default delivery details.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `customer_id` | `SERIAL` | `PRIMARY KEY` | Unique customer identifier |
+| `name` | `VARCHAR(120)` | `NOT NULL` | Full name |
+| `email` | `VARCHAR(255)` | `NOT NULL UNIQUE` | Login/contact email |
+| `phone` | `VARCHAR(20)` | `NOT NULL` | Contact phone number |
+| `city` | `VARCHAR(100)` | `NOT NULL` | City |
+| `delivery_address` | `TEXT` | `NOT NULL` | Full shipping address |
+
+---
+
+### 4. `carts`
+Stores one persistent shopping cart per customer.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `cart_id` | `SERIAL` | `PRIMARY KEY` | Unique cart identifier |
+| `customer_id` | `INTEGER` | `NOT NULL UNIQUE`, `FK -> customers(customer_id) ON DELETE CASCADE` | Cart owner (1:1 with customer) |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | Cart creation time |
+| `updated_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | Last cart update time |
+
+---
+
+### 5. `cart_items`
+Stores line items inside a customer's shopping cart.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `cart_item_id` | `SERIAL` | `PRIMARY KEY` | Unique cart item identifier |
+| `cart_id` | `INTEGER` | `NOT NULL`, `FK -> carts(cart_id) ON DELETE CASCADE` | Parent cart |
+| `product_id` | `INTEGER` | `NOT NULL`, `FK -> products(product_id) ON DELETE CASCADE` | Product added |
+| `size` | `VARCHAR(20)` | `NOT NULL` | Selected size |
+| `quantity` | `INTEGER` | `NOT NULL`, `CHECK (quantity > 0)` | Units requested |
+
+**Constraints & Indexes:** `UNIQUE (cart_id, product_id, size)`, `idx_cart_items_cart_id`, `idx_cart_items_product_id`
+
+---
+
+### 6. `orders`
+Stores placed customer orders and delivery lifecycle status.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `order_id` | `SERIAL` | `PRIMARY KEY` | Unique order identifier |
+| `customer_id` | `INTEGER` | `NOT NULL`, `FK -> customers(customer_id) ON DELETE RESTRICT` | Customer who placed the order |
+| `status` | `VARCHAR(30)` | `NOT NULL`, `CHECK` in valid statuses | `PLACED`, `CONFIRMED`, `SHIPPED`, `DELIVERED`, `CANCELLED`, `RETURNED` |
+| `total` | `NUMERIC(10, 2)` | `NOT NULL`, `CHECK (total >= 0)` | Final order total in INR (₹) |
+| `delivery_address` | `TEXT` | `NOT NULL` | Snapshot of shipping address at order time |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | Order placement timestamp |
+| `delivered_at` | `TIMESTAMPTZ` | `NULL`, `CHECK (delivered_at IS NULL OR delivered_at >= created_at)` | Delivery timestamp (used for 15-day return window) |
+
+**Indexes:** `idx_orders_customer_id`, `idx_orders_status`, `idx_orders_created_at`
+
+---
+
+### 7. `order_items`
+Stores immutable snapshots of items purchased inside an order.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `order_item_id` | `SERIAL` | `PRIMARY KEY` | Unique order item identifier |
+| `order_id` | `INTEGER` | `NOT NULL`, `FK -> orders(order_id) ON DELETE CASCADE` | Parent order |
+| `product_id` | `INTEGER` | `NOT NULL`, `FK -> products(product_id) ON DELETE RESTRICT` | Purchased product |
+| `size` | `VARCHAR(20)` | `NOT NULL` | Purchased size |
+| `quantity` | `INTEGER` | `NOT NULL`, `CHECK (quantity > 0)` | Units purchased |
+| `price` | `NUMERIC(10, 2)` | `NOT NULL`, `CHECK (price > 0)` | Unit price snapshot at checkout time |
+
+**Indexes:** `idx_order_items_order_id`, `idx_order_items_product_id`
+
+---
+
+### 8. `returns`
+Stores return requests linked to delivered orders.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `return_id` | `SERIAL` | `PRIMARY KEY` | Unique return identifier |
+| `order_id` | `INTEGER` | `NOT NULL UNIQUE`, `FK -> orders(order_id) ON DELETE RESTRICT` | Returned order (1 return max per order) |
+| `reason` | `TEXT` | `NOT NULL` | Customer's return reason |
+| `status` | `VARCHAR(30)` | `NOT NULL DEFAULT 'REQUESTED'`, `CHECK` in valid statuses | `REQUESTED`, `APPROVED`, `PICKED_UP`, `REFUNDED`, `REJECTED` |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT NOW()` | Return request timestamp |
+
+---
+
+## Table Relationships
+
+```text
+products (1) ────────< (N) product_variants
+products (1) ────────< (N) cart_items
+products (1) ────────< (N) order_items
+
+customers (1) ─────── (1) carts
+carts (1) ───────────< (N) cart_items
+
+customers (1) ───────< (N) orders
+orders (1) ──────────< (N) order_items
+orders (1) ────────── (0..1) returns
+```
+
+- **One-to-Many (`products -> product_variants`)**: Each product has multiple sizes, each with its own stock count.
+- **One-to-One (`customers -> carts`)**: Each customer owns at most one active shopping cart.
+- **One-to-Many (`carts -> cart_items`)**: A cart holds multiple `(product, size, quantity)` items.
+- **One-to-Many (`customers -> orders`)**: A customer can place many orders.
+- **One-to-Many (`orders -> order_items`)**: An order contains one or more purchased line items with price snapshots.
+- **One-to-Zero-or-One (`orders -> returns`)**: A delivered order can have at most one return record (`UNIQUE(order_id)` prevents duplicate returns).
+
+---
+
+## Project Structure
+
+```text
+myntra-ai-shopping-agent/
+├── backend/
+│   ├── app/
+│   │   ├── config.py          # Environment-based configuration (DATABASE_URL, GEMINI_MODEL, etc.)
+│   │   ├── database.py        # SQLAlchemy engine, SessionLocal, Base, get_db dependency
+│   │   └── models/            # SQLAlchemy ORM models for all 8 PostgreSQL tables
+│   └── requirements.txt       # Python dependencies
+├── database/
+│   ├── schema.sql             # Pure PostgreSQL DDL (tables, constraints, indexes)
+│   ├── init_db.py             # Creates tables in PostgreSQL
+│   ├── seed.py                # Idempotent seed script (108 products, 25 customers, 48 orders, returns)
+│   └── verify_db.py           # Day 1 database health & count verification script
+├── docs/
+│   └── implementation_plan.md # Detailed Phase 1 (Day 1–3) implementation plan
+├── frontend/                  # React + Vite + Tailwind CSS app (Day 3)
+├── tests/
+│   ├── conftest.py            # Shared Pytest database fixtures
+│   └── test_day1_database.py  # Automated Day 1 PostgreSQL schema & seed tests
+├── .env.example               # Template for required environment variables
+├── .gitignore                 # Keeps secrets, caches, and build artifacts out of Git
+└── README.md                  # Project documentation
+```
+
+---
+
+## Setup Instructions (Day 1)
+
+### 1. Prerequisites
+- Python 3.11+ (tested on Python 3.12)
+- PostgreSQL 14+ (local installation, Docker, or a free Supabase PostgreSQL project)
+
+### 2. Configure Environment Variables
+Copy `.env.example` to `.env` and fill in your PostgreSQL connection string:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Edit `.env`:
+```env
+DATABASE_URL=postgresql+psycopg2://postgres:YOUR_PASSWORD@localhost:5432/myntra_shopping_agent
+```
+*(For Supabase PostgreSQL, paste your Session/Direct Connection URI with `postgresql+psycopg2://` prefix and `?sslmode=require`.)*
+
+### 3. Install Python Dependencies
+```powershell
+pip install -r backend/requirements.txt
+```
+
+### 4. Initialize the Database Schema
+```powershell
+python database/init_db.py
+```
+
+### 5. Seed Sample Data
+```powershell
+python database/seed.py
+```
+
+### 6. Verify Day 1 Database Setup & Run Tests
+```powershell
+python database/verify_db.py
+pytest tests/test_day1_database.py -v
+```
+
+---
+
+## Day 2 — FastAPI Backend, 8 Shopping Tools & Security Architecture
+
+### Reusable Shopping Tools (`backend/app/tools/shopping_tools.py`)
+1. `search_products(ctx, category, colour, size, max_price, brand, keyword)` — Live PostgreSQL catalog filter with real stock.
+2. `get_product(ctx, product_id)` — Full product details & per-size stock.
+3. `add_to_cart(ctx, product_id, size, quantity)` — Stock-validated cart addition for the authenticated customer.
+4. `view_cart(ctx)` — Cart summary calculated strictly from PostgreSQL `products.price`.
+5. `place_order(ctx)` — Atomic transaction using `SELECT ... FOR UPDATE` row locking and backend-verified `pending_checkouts` confirmation.
+6. `track_order(ctx, order_id)` — Ownership-checked order tracking.
+7. `start_return(ctx, order_id, reason)` — Enforces ownership, delivered status, 15-day return window, and no duplicate returns.
+8. `get_my_orders(ctx)` — Returns only the authenticated customer's orders.
+
+*(Plus `prepare_checkout(ctx)` to generate the `PENDING` checkout summary awaiting explicit customer confirmation.)*
+
+### REST API Endpoints (`backend/app/api/`)
+- `GET /health` — API & PostgreSQL connectivity health check
+- `GET /api/me` — Currently authenticated customer profile
+- `GET /api/products/search` — Search real products in PostgreSQL
+- `GET /api/products/{product_id}` — Product details & available sizes
+- `GET /api/cart`, `POST /api/cart/items`, `DELETE /api/cart/items/{cart_item_id}` — Cart management
+- `POST /api/orders/checkout/initiate` — Step 1: Prepare order summary & `PENDING` checkout state
+- `GET /api/orders/checkout/pending` — Inspect active pending checkout
+- `POST /api/orders/checkout/confirm` — Step 2: Explicit authenticated customer confirmation
+- `POST /api/orders/place` — Step 3: Place order (fails with HTTP `409` unless explicitly confirmed)
+- `GET /api/orders`, `GET /api/orders/{order_id}`, `POST /api/orders/{order_id}/return` — Orders & returns
+
+### Development Authentication Limitation
+For Phase 1 local development, [dependencies.py](backend/app/api/dependencies.py) resolves the authenticated customer from the optional `X-Customer-Id` header (defaulting to sample customer #1: `Aarav Sharma`). In production, this must be replaced by signed JWT / OAuth2 session authentication. Customer identity is **never** accepted from AI tool arguments or request bodies.
+
+### Running the FastAPI Server & Day 2 Tests
+```powershell
+uvicorn backend.app.main:app --reload --port 8000
+pytest tests/test_day2_backend_tools.py -v
+```
+
+---
+
+## Day 3 — Gemini AI Agent & Myntra-Inspired React Frontend
+
+### AI Agent Architecture (`backend/app/services/agent_service.py` & `backend/app/api/chat.py`)
+- **Model:** `gemini-3.5-flash-lite` via the official `google-genai` Python SDK (configured via `GEMINI_MODEL` in `.env`, with automatic backoff retry on transient `429`/`503` errors).
+- **Tool Calling Loop:** Binds Gemini function declarations strictly to our 8 Day 2 backend shopping tools (+ `prepare_checkout`), executing every call through `execute_tool(ctx, name, args)` with zero raw SQL and zero forbidden arguments (`customer_id`, `price`, `discount`, `stock`, `confirmed`).
+- **Per-Customer Memory:** `ConversationMemoryStore` isolates chat turns and recently shown product references strictly by `(customer_id, session_id)`.
+- **Backend-Verified Order Confirmation:** Calling `place_order` before confirmation is always blocked. Customers can explicitly confirm either by clicking **Confirm & Place Order** in the React UI or replying `"Yes, confirm my order"` (verified strictly by the backend before the AI runs).
+- **Chat Endpoints:** `POST /api/chat` and `DELETE /api/chat/{session_id}`.
+
+### Myntra-Inspired React + Vite + Tailwind CSS UI (`frontend/`)
+- Clean Myntra-style shopping assistant (`App.jsx`, `Navbar.jsx`, `ProductCard.jsx`, `ProductDetailModal.jsx`, `CartSidebar.jsx`, `OrderConfirmationCard.jsx`, `OrdersPanel.jsx`).
+- Features natural-language chat, quick-start prompts, tool-call transparency pills, live product result cards with per-size stock pills, Add-to-Bag interaction, Shopping Bag sidebar, explicit Order Confirmation card, My Orders panel, loading states, and error banners.
+
+### Running the Full Stack (Backend + Frontend)
+Open two terminals from the project root:
+
+**Terminal 1 — FastAPI Backend (Port 8000):**
+```powershell
+uvicorn backend.app.main:app --reload --port 8000
+```
+
+**Terminal 2 — React + Vite Frontend (Port 5173):**
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+Then open `http://localhost:5173` in your browser!
+
+### Running the Complete Phase 1 Test Suite (Day 1 – Day 3)
+```powershell
+pytest tests -v
+```
