@@ -1,0 +1,255 @@
+"""
+The 8 Reusable Myntra Shopping Tools (plus `prepare_checkout` summary helper).
+
+Security Architecture (Important for Project Review):
+1. `ToolContext` carries `(db, customer_id)` directly from the authenticated FastAPI
+   request context — NEVER from AI tool arguments.
+2. None of these tool functions accept `customer_id`, `price`, `discount`, `stock`,
+   or an AI-generated `confirmed` flag.
+3. `execute_tool()` strictly validates allowed argument names and rejects any attempt
+   by an AI model or prompt injection to pass forbidden fields like `customer_id`
+   or `price`.
+4. All tools return JSON-serializable Python dictionaries built directly from live
+   PostgreSQL rows so both unit tests and Gemini tool-calling (Day 3) can consume
+   them cleanly.
+"""
+
+from __future__ import annotations
+
+import inspect
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from sqlalchemy.orm import Session
+
+from backend.app.services.cart_service import add_to_cart_service, view_cart_service
+from backend.app.services.order_service import (
+    get_my_orders_service,
+    initiate_checkout_service,
+    place_order_service,
+    start_return_service,
+    track_order_service,
+)
+from backend.app.services.product_service import get_product_service, search_products_service
+from backend.app.utils.exceptions import ShoppingAppError, ValidationError
+
+
+@dataclass(frozen=True)
+class ToolContext:
+    """Trusted backend execution context injected into every shopping tool."""
+
+    db: Session
+    customer_id: int
+
+
+# ==============================================================================
+# 1. search_products
+# ==============================================================================
+def search_products(
+    ctx: ToolContext,
+    *,
+    category: str | None = None,
+    colour: str | None = None,
+    size: str | None = None,
+    max_price: float | None = None,
+    brand: str | None = None,
+    keyword: str | None = None,
+) -> dict[str, Any]:
+    """Search real PostgreSQL products matching filters with actual live stock."""
+    result = search_products_service(
+        ctx.db,
+        category=category,
+        colour=colour,
+        size=size,
+        max_price=max_price,
+        brand=brand,
+        keyword=keyword,
+    )
+    return result.model_dump(mode="json")
+
+
+# ==============================================================================
+# 2. get_product
+# ==============================================================================
+def get_product(ctx: ToolContext, *, product_id: int) -> dict[str, Any]:
+    """Return full product details and per-size stock from PostgreSQL."""
+    result = get_product_service(ctx.db, product_id=product_id)
+    return result.model_dump(mode="json")
+
+
+# ==============================================================================
+# 3. add_to_cart
+# ==============================================================================
+def add_to_cart(
+    ctx: ToolContext,
+    *,
+    product_id: int,
+    size: str,
+    quantity: int = 1,
+) -> dict[str, Any]:
+    """Add an item to the authenticated customer's cart after validating stock."""
+    result = add_to_cart_service(
+        ctx.db,
+        customer_id=ctx.customer_id,
+        product_id=product_id,
+        size=size,
+        quantity=quantity,
+    )
+    return result.model_dump(mode="json")
+
+
+# ==============================================================================
+# 4. view_cart
+# ==============================================================================
+def view_cart(ctx: ToolContext) -> dict[str, Any]:
+    """Return the authenticated customer's cart with totals from official DB prices."""
+    result = view_cart_service(ctx.db, customer_id=ctx.customer_id)
+    return result.model_dump(mode="json")
+
+
+# ==============================================================================
+# Helper: prepare_checkout (creates PENDING checkout summary awaiting approval)
+# ==============================================================================
+def prepare_checkout(ctx: ToolContext) -> dict[str, Any]:
+    """
+    Create a backend `PENDING` checkout state and return the order summary
+    so the customer can review items, official total, and address before confirming.
+    """
+    result = initiate_checkout_service(ctx.db, customer_id=ctx.customer_id)
+    return result.model_dump(mode="json")
+
+
+# ==============================================================================
+# 5. place_order
+# ==============================================================================
+def place_order(ctx: ToolContext) -> dict[str, Any]:
+    """
+    Place an order from the authenticated customer's cart.
+
+    SECURITY:
+    - Takes NO `confirmed` parameter — never trusts an AI-generated confirmation flag.
+    - Succeeds ONLY if the backend `pending_checkouts` table contains an unexpired,
+      cart-matching checkout explicitly confirmed by the authenticated customer.
+    - Locks inventory rows (`SELECT ... FOR UPDATE`) to prevent negative stock and
+      concurrent overselling of the last piece.
+    """
+    result = place_order_service(ctx.db, customer_id=ctx.customer_id)
+    return result.model_dump(mode="json")
+
+
+# ==============================================================================
+# 6. track_order
+# ==============================================================================
+def track_order(ctx: ToolContext, *, order_id: int) -> dict[str, Any]:
+    """Return order status ONLY if the order belongs to the authenticated customer."""
+    result = track_order_service(ctx.db, customer_id=ctx.customer_id, order_id=order_id)
+    return result.model_dump(mode="json")
+
+
+# ==============================================================================
+# 7. start_return
+# ==============================================================================
+def start_return(ctx: ToolContext, *, order_id: int, reason: str) -> dict[str, Any]:
+    """
+    Initiate a return request after enforcing ownership, delivered status,
+    15-day delivery window, and no-duplicate rules.
+    """
+    result = start_return_service(
+        ctx.db,
+        customer_id=ctx.customer_id,
+        order_id=order_id,
+        reason=reason,
+    )
+    return result.model_dump(mode="json")
+
+
+# ==============================================================================
+# 8. get_my_orders
+# ==============================================================================
+def get_my_orders(ctx: ToolContext) -> dict[str, Any]:
+    """Return ONLY the authenticated customer's orders."""
+    result = get_my_orders_service(ctx.db, customer_id=ctx.customer_id)
+    return result.model_dump(mode="json")
+
+
+# Registry mapping tool names to backend functions (used by Day 3 Gemini agent)
+TOOL_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
+    "search_products": search_products,
+    "get_product": get_product,
+    "add_to_cart": add_to_cart,
+    "view_cart": view_cart,
+    "prepare_checkout": prepare_checkout,
+    "place_order": place_order,
+    "track_order": track_order,
+    "start_return": start_return,
+    "get_my_orders": get_my_orders,
+}
+
+# Arguments that must NEVER be accepted from external/AI tool calls
+FORBIDDEN_TOOL_ARGS = {"customer_id", "price", "unit_price", "discount", "stock", "confirmed"}
+
+
+def execute_tool(
+    ctx: ToolContext,
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Safely dispatch a named tool call with strict parameter validation.
+
+    Returns a structured envelope:
+        {"ok": True, "tool": tool_name, "data": ...}
+    or on business/validation errors:
+        {"ok": False, "tool": tool_name, "error_code": ..., "error": ...}
+    """
+    args = dict(arguments or {})
+
+    if tool_name not in TOOL_REGISTRY:
+        return {
+            "ok": False,
+            "tool": tool_name,
+            "error_code": "UNKNOWN_TOOL",
+            "error": f"Tool '{tool_name}' is not supported.",
+        }
+
+    # Explicitly block forbidden security-sensitive arguments
+    forbidden_passed = FORBIDDEN_TOOL_ARGS.intersection(args.keys())
+    if forbidden_passed:
+        return {
+            "ok": False,
+            "tool": tool_name,
+            "error_code": "FORBIDDEN_ARGUMENT",
+            "error": (
+                f"Forbidden argument(s) rejected: {', '.join(sorted(forbidden_passed))}. "
+                "Identity, prices, stock, and confirmation are controlled exclusively by the backend."
+            ),
+        }
+
+    tool_fn = TOOL_REGISTRY[tool_name]
+    allowed_params = set(inspect.signature(tool_fn).parameters.keys()) - {"ctx"}
+    unexpected = set(args.keys()) - allowed_params
+    if unexpected:
+        return {
+            "ok": False,
+            "tool": tool_name,
+            "error_code": "INVALID_ARGUMENT",
+            "error": f"Unexpected argument(s): {', '.join(sorted(unexpected))}.",
+        }
+
+    try:
+        data = tool_fn(ctx, **args)
+        return {"ok": True, "tool": tool_name, "data": data}
+    except ShoppingAppError as exc:
+        return {
+            "ok": False,
+            "tool": tool_name,
+            "error_code": exc.error_code,
+            "error": exc.message,
+        }
+    except (TypeError, ValueError) as exc:
+        return {
+            "ok": False,
+            "tool": tool_name,
+            "error_code": ValidationError.error_code,
+            "error": f"Invalid arguments for '{tool_name}': {exc}",
+        }

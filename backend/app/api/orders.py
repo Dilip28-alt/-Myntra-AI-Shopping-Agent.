@@ -1,0 +1,122 @@
+"""Authenticated checkout, order placement, order tracking, and return endpoints."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
+
+from backend.app.api.dependencies import get_current_customer
+from backend.app.database import get_db
+from backend.app.models import Customer
+from backend.app.schemas.shopping import (
+    CheckoutSummaryOut,
+    ConfirmCheckoutRequest,
+    MyOrdersOut,
+    OrderOut,
+    ReturnOut,
+    ReturnReasonBody,
+)
+from backend.app.services.order_service import (
+    confirm_checkout_service,
+    get_my_orders_service,
+    get_pending_checkout_service,
+    initiate_checkout_service,
+    place_order_service,
+    start_return_service,
+    track_order_service,
+)
+
+router = APIRouter(prefix="/api/orders", tags=["Orders & Returns"])
+
+
+@router.post(
+    "/checkout/initiate",
+    response_model=CheckoutSummaryOut,
+    summary="Step 1: Prepare order summary & pending checkout awaiting customer confirmation",
+)
+def initiate_checkout_endpoint(
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> CheckoutSummaryOut:
+    return initiate_checkout_service(db, customer_id=current_customer.customer_id)
+
+
+@router.get(
+    "/checkout/pending",
+    response_model=CheckoutSummaryOut | None,
+    summary="Get active pending checkout state for authenticated customer",
+)
+def get_pending_checkout_endpoint(
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> CheckoutSummaryOut | None:
+    return get_pending_checkout_service(db, customer_id=current_customer.customer_id)
+
+
+@router.post(
+    "/checkout/confirm",
+    response_model=CheckoutSummaryOut,
+    summary="Step 2: Explicit authenticated customer confirmation of pending checkout",
+)
+def confirm_checkout_endpoint(
+    payload: ConfirmCheckoutRequest,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> CheckoutSummaryOut:
+    return confirm_checkout_service(
+        db,
+        customer_id=current_customer.customer_id,
+        confirmation_token=payload.confirmation_token,
+    )
+
+
+@router.post(
+    "/place",
+    response_model=OrderOut,
+    summary="Step 3: Place order (fails unless backend pending checkout is explicitly confirmed)",
+)
+def place_order_endpoint(
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> OrderOut:
+    return place_order_service(db, customer_id=current_customer.customer_id)
+
+
+@router.get("", response_model=MyOrdersOut, summary="List authenticated customer's orders")
+def get_my_orders_endpoint(
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> MyOrdersOut:
+    return get_my_orders_service(db, customer_id=current_customer.customer_id)
+
+
+@router.get("/{order_id}", response_model=OrderOut, summary="Track an order owned by the customer")
+def track_order_endpoint(
+    order_id: int,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> OrderOut:
+    return track_order_service(
+        db,
+        customer_id=current_customer.customer_id,
+        order_id=order_id,
+    )
+
+
+@router.post(
+    "/{order_id}/return",
+    response_model=ReturnOut,
+    summary="Start a return request for a delivered order within 15 days",
+)
+def start_return_endpoint(
+    order_id: int,
+    payload: ReturnReasonBody,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> ReturnOut:
+    return start_return_service(
+        db,
+        customer_id=current_customer.customer_id,
+        order_id=order_id,
+        reason=payload.reason,
+    )
