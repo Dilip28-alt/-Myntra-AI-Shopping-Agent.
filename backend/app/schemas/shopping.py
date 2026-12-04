@@ -72,6 +72,27 @@ class AddToCartRequest(BaseModel):
     quantity: int = Field(default=1, gt=0, le=10, description="Number of units to add")
 
 
+class UpdateCartItemRequest(BaseModel):
+    quantity: int = Field(..., gt=0, le=10, description="New desired quantity (1 to 10)")
+
+
+class StockValidationIssue(BaseModel):
+    cart_item_id: int
+    product_id: int
+    product_name: str
+    size: str
+    requested_quantity: int
+    available_stock: int
+    message: str
+
+
+class CartStockValidationOut(BaseModel):
+    customer_id: int
+    is_valid: bool
+    item_count: int
+    issues: list[StockValidationIssue]
+
+
 class CartItemOut(BaseModel):
     cart_item_id: int
     product_id: int
@@ -157,3 +178,41 @@ class StartReturnRequest(BaseModel):
 
 class ReturnReasonBody(BaseModel):
     reason: str = Field(..., min_length=5, max_length=500, description="Reason for return")
+
+
+class CheckoutCancelledOut(BaseModel):
+    cancelled: bool
+    message: str
+
+
+class TrackingStepOut(BaseModel):
+    step: str
+    label: str
+    completed: bool
+    current: bool
+
+
+class ReturnEligibilityOut(BaseModel):
+    order_id: int
+    eligible: bool
+    reason: str
+    return_window_days: int
+    days_since_delivery: int | None = None
+    days_remaining: int | None = None
+    existing_return: ReturnOut | None = None
+
+
+class OrderTrackingOut(BaseModel):
+    order_id: int
+    customer_id: int
+    status: str
+    total: Decimal
+    delivery_address: str
+    created_at: datetime
+    delivered_at: datetime | None = None
+    estimated_delivery: datetime | None = None
+    can_cancel: bool
+    timeline: list[TrackingStepOut]
+    return_eligibility: ReturnEligibilityOut
+    items: list[OrderItemOut]
+    return_request: ReturnOut | None = None

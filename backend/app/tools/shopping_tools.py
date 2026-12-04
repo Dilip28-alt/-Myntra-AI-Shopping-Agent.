@@ -22,13 +22,23 @@ from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
-from backend.app.services.cart_service import add_to_cart_service, view_cart_service
+from backend.app.services.cart_service import (
+    add_to_cart_service,
+    clear_cart_service,
+    remove_from_cart_service,
+    update_cart_item_quantity_service,
+    validate_cart_stock_service,
+    view_cart_service,
+)
 from backend.app.services.order_service import (
+    cancel_order_service,
+    cancel_pending_checkout_service,
+    check_return_eligibility_service,
     get_my_orders_service,
+    get_order_tracking_service,
     initiate_checkout_service,
     place_order_service,
     start_return_service,
-    track_order_service,
 )
 from backend.app.services.product_service import get_product_service, search_products_service
 from backend.app.utils.exceptions import ShoppingAppError, ValidationError
@@ -138,11 +148,11 @@ def place_order(ctx: ToolContext) -> dict[str, Any]:
 
 
 # ==============================================================================
-# 6. track_order
+# 6. track_order (Day 4: includes live timeline & return eligibility)
 # ==============================================================================
 def track_order(ctx: ToolContext, *, order_id: int) -> dict[str, Any]:
-    """Return order status ONLY if the order belongs to the authenticated customer."""
-    result = track_order_service(ctx.db, customer_id=ctx.customer_id, order_id=order_id)
+    """Return order status, tracking timeline, and return eligibility ONLY if owned by customer."""
+    result = get_order_tracking_service(ctx.db, customer_id=ctx.customer_id, order_id=order_id)
     return result.model_dump(mode="json")
 
 
@@ -172,17 +182,103 @@ def get_my_orders(ctx: ToolContext) -> dict[str, Any]:
     return result.model_dump(mode="json")
 
 
-# Registry mapping tool names to backend functions (used by Day 3 Gemini agent)
+# ==============================================================================
+# Day 4 Order Management Tools (Cart edits, Stock Validation, Cancel, Eligibility)
+# ==============================================================================
+def update_cart_item(ctx: ToolContext, *, cart_item_id: int, quantity: int) -> dict[str, Any]:
+    """Update item quantity in the authenticated customer's cart with live stock validation."""
+    result = update_cart_item_quantity_service(
+        ctx.db,
+        customer_id=ctx.customer_id,
+        cart_item_id=cart_item_id,
+        quantity=quantity,
+    )
+    return result.model_dump(mode="json")
+
+
+def remove_from_cart(ctx: ToolContext, *, cart_item_id: int) -> dict[str, Any]:
+    """Remove an item from the authenticated customer's cart."""
+    result = remove_from_cart_service(
+        ctx.db,
+        customer_id=ctx.customer_id,
+        cart_item_id=cart_item_id,
+    )
+    return result.model_dump(mode="json")
+
+
+def clear_cart(ctx: ToolContext) -> dict[str, Any]:
+    """Clear all items from the authenticated customer's cart."""
+    result = clear_cart_service(ctx.db, customer_id=ctx.customer_id)
+    return result.model_dump(mode="json")
+
+
+def validate_cart_stock(ctx: ToolContext) -> dict[str, Any]:
+    """Validate every item in the customer's cart against live PostgreSQL stock."""
+    result = validate_cart_stock_service(ctx.db, customer_id=ctx.customer_id)
+    return result.model_dump(mode="json")
+
+
+def cancel_checkout(ctx: ToolContext) -> dict[str, Any]:
+    """Cancel an active pending checkout without deleting cart items."""
+    result = cancel_pending_checkout_service(ctx.db, customer_id=ctx.customer_id)
+    return result.model_dump(mode="json")
+
+
+def cancel_order(ctx: ToolContext, *, order_id: int) -> dict[str, Any]:
+    """Cancel a PLACED/CONFIRMED order owned by the customer and restore stock."""
+    result = cancel_order_service(ctx.db, customer_id=ctx.customer_id, order_id=order_id)
+    return result.model_dump(mode="json")
+
+
+def check_return_eligibility(ctx: ToolContext, *, order_id: int) -> dict[str, Any]:
+    """Check whether an order owned by the customer is eligible for return (15-day rule)."""
+    result = check_return_eligibility_service(
+        ctx.db,
+        customer_id=ctx.customer_id,
+        order_id=order_id,
+    )
+    return result.model_dump(mode="json")
+
+
+def request_human_support(
+    ctx: ToolContext,
+    *,
+    issue_summary: str,
+    order_id: int | None = None,
+    priority: str = "MEDIUM",
+) -> dict[str, Any]:
+    """Escalate an authenticated customer's issue to the human support handoff queue."""
+    from backend.app.services.admin_service import create_support_ticket_service
+
+    result = create_support_ticket_service(
+        ctx.db,
+        customer_id=ctx.customer_id,
+        issue_summary=issue_summary,
+        order_id=order_id,
+        priority=priority,
+    )
+    return result.model_dump(mode="json")
+
+
+# Registry mapping tool names to backend functions (used by Gemini AI agent & Day 5 MCP)
 TOOL_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
     "search_products": search_products,
     "get_product": get_product,
     "add_to_cart": add_to_cart,
     "view_cart": view_cart,
+    "update_cart_item": update_cart_item,
+    "remove_from_cart": remove_from_cart,
+    "clear_cart": clear_cart,
+    "validate_cart_stock": validate_cart_stock,
     "prepare_checkout": prepare_checkout,
+    "cancel_checkout": cancel_checkout,
     "place_order": place_order,
     "track_order": track_order,
+    "cancel_order": cancel_order,
+    "check_return_eligibility": check_return_eligibility,
     "start_return": start_return,
     "get_my_orders": get_my_orders,
+    "request_human_support": request_human_support,
 }
 
 # Arguments that must NEVER be accepted from external/AI tool calls

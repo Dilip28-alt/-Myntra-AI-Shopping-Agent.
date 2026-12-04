@@ -180,3 +180,14 @@ def atomic_deduct_variant_stock(db: Session, variant_id: int, quantity: int) -> 
         .returning(ProductVariant.stock)
     )
     return db.scalar(stmt)
+
+
+def atomic_restore_variant_stock(db: Session, variant_id: int, quantity: int) -> int | None:
+    """Atomically restore stock inside PostgreSQL when an eligible order is cancelled."""
+    stmt = (
+        update(ProductVariant)
+        .where(ProductVariant.variant_id == variant_id)
+        .values(stock=ProductVariant.stock + quantity)
+        .returning(ProductVariant.stock)
+    )
+    return db.scalar(stmt)

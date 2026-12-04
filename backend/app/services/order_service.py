@@ -47,16 +47,21 @@ from backend.app.repositories.order_repo import (
 )
 from backend.app.repositories.product_repo import (
     atomic_deduct_variant_stock,
+    atomic_restore_variant_stock,
     get_variant,
     get_variant_for_update,
 )
 from backend.app.schemas.shopping import (
     CartOut,
+    CheckoutCancelledOut,
     CheckoutSummaryOut,
     MyOrdersOut,
     OrderItemOut,
     OrderOut,
+    OrderTrackingOut,
+    ReturnEligibilityOut,
     ReturnOut,
+    TrackingStepOut,
 )
 from backend.app.services.cart_service import view_cart_service
 from backend.app.utils.exceptions import (
@@ -406,6 +411,11 @@ def place_order_service(db: Session, customer_id: int) -> OrderOut:
 
         created_order = get_order_by_id(db, order.order_id)
         assert created_order is not None
+
+        # Day 5: Automatically log/send order confirmation email
+        from backend.app.services.email_service import send_order_confirmation_email
+
+        send_order_confirmation_email(db, created_order, customer)
         return _serialize_order(created_order)
 
     except Exception:
@@ -513,10 +523,245 @@ def start_return_service(
         ) from exc
 
     db.refresh(ret)
+
+    # Day 5: Automatically log/send return confirmation email
+    customer = get_customer_by_id(db, customer_id)
+    if customer is not None:
+        from backend.app.services.email_service import send_return_confirmation_email
+
+        send_return_confirmation_email(db, order=order, customer=customer, ret=ret)
+
     return ReturnOut(
         return_id=ret.return_id,
         order_id=ret.order_id,
         reason=ret.reason,
         status=ret.status,
         created_at=ret.created_at,
+    )
+
+
+def cancel_pending_checkout_service(db: Session, customer_id: int) -> CheckoutCancelledOut:
+    """Explicitly cancel an active pending/confirmed checkout for the authenticated customer."""
+    customer = get_customer_by_id(db, customer_id)
+    if customer is None:
+        raise NotFoundError(f"Customer {customer_id} not found.")
+
+    pending = get_pending_checkout_by_customer(db, customer_id, for_update=True)
+    if pending is None or pending.status not in ("PENDING", "CONFIRMED"):
+        return CheckoutCancelledOut(
+            cancelled=False,
+            message="There is no active pending checkout to cancel.",
+        )
+
+    pending.status = "CANCELLED"
+    pending.customer_confirmed_at = None
+    db.commit()
+    return CheckoutCancelledOut(
+        cancelled=True,
+        message="Your pending checkout has been cancelled. Your cart items are still saved.",
+    )
+
+
+def cancel_order_service(db: Session, *, customer_id: int, order_id: int) -> OrderOut:
+    """
+    Cancel an order owned by the authenticated customer and atomically restore stock.
+
+    Business rules:
+    - Order must belong to the authenticated customer.
+    - Only orders in `PLACED` or `CONFIRMED` status can be cancelled.
+    - Shipped, delivered, returned, or already cancelled orders cannot be cancelled.
+    - Restores `product_variants.stock` atomically inside the same DB transaction.
+    """
+    if order_id <= 0:
+        raise ValidationError("order_id must be a positive integer.")
+
+    order = get_order_by_id(db, order_id)
+    if order is None:
+        raise NotFoundError(f"Order #{order_id} was not found.")
+    if order.customer_id != customer_id:
+        raise AccessDeniedError("You do not have permission to cancel this order.")
+
+    if order.status not in ("PLACED", "CONFIRMED"):
+        raise ValidationError(
+            f"Order #{order_id} cannot be cancelled because its status is '{order.status}'. "
+            "Only PLACED or CONFIRMED orders can be cancelled before shipping."
+        )
+
+    try:
+        sorted_items = sorted(order.items, key=lambda oi: (oi.product_id, oi.size.lower()))
+        for item in sorted_items:
+            variant = get_variant_for_update(db, item.product_id, item.size)
+            if variant is not None:
+                atomic_restore_variant_stock(db, variant.variant_id, item.quantity)
+
+        order.status = "CANCELLED"
+        db.commit()
+        refreshed = get_order_by_id(db, order.order_id)
+        assert refreshed is not None
+        return _serialize_order(refreshed)
+    except Exception:
+        db.rollback()
+        raise
+
+
+def evaluate_return_eligibility(order: Order) -> ReturnEligibilityOut:
+    """
+    Compute exact return eligibility details for an order without mutating state.
+    Shared by both `check_return_eligibility_service` and `get_order_tracking_service`.
+    """
+    existing_return_out = None
+    if order.return_request is not None:
+        existing_return_out = ReturnOut(
+            return_id=order.return_request.return_id,
+            order_id=order.return_request.order_id,
+            reason=order.return_request.reason,
+            status=order.return_request.status,
+            created_at=order.return_request.created_at,
+        )
+        return ReturnEligibilityOut(
+            order_id=order.order_id,
+            eligible=False,
+            reason=(
+                f"A return request (#{order.return_request.return_id}, status: "
+                f"{order.return_request.status}) already exists for this order."
+            ),
+            return_window_days=RETURN_WINDOW_DAYS,
+            existing_return=existing_return_out,
+        )
+
+    if order.status != "DELIVERED" or order.delivered_at is None:
+        return ReturnEligibilityOut(
+            order_id=order.order_id,
+            eligible=False,
+            reason=(
+                f"Order status is '{order.status}'. Only delivered orders are eligible for returns."
+            ),
+            return_window_days=RETURN_WINDOW_DAYS,
+        )
+
+    now = datetime.now(timezone.utc)
+    delivered_at = order.delivered_at
+    if delivered_at.tzinfo is None:
+        delivered_at = delivered_at.replace(tzinfo=timezone.utc)
+
+    elapsed_days = (now - delivered_at).total_seconds() / 86400.0
+    days_since = max(0, int(elapsed_days))
+
+    if elapsed_days > RETURN_WINDOW_DAYS:
+        return ReturnEligibilityOut(
+            order_id=order.order_id,
+            eligible=False,
+            reason=(
+                f"Delivered {days_since} day(s) ago, which exceeds the "
+                f"{RETURN_WINDOW_DAYS}-day return policy window."
+            ),
+            return_window_days=RETURN_WINDOW_DAYS,
+            days_since_delivery=days_since,
+            days_remaining=0,
+        )
+
+    remaining = max(0, RETURN_WINDOW_DAYS - days_since)
+    return ReturnEligibilityOut(
+        order_id=order.order_id,
+        eligible=True,
+        reason=(
+            f"Eligible for return — delivered {days_since} day(s) ago "
+            f"({remaining} day(s) remaining in the {RETURN_WINDOW_DAYS}-day return window)."
+        ),
+        return_window_days=RETURN_WINDOW_DAYS,
+        days_since_delivery=days_since,
+        days_remaining=remaining,
+    )
+
+
+def check_return_eligibility_service(
+    db: Session,
+    *,
+    customer_id: int,
+    order_id: int,
+) -> ReturnEligibilityOut:
+    """Return exact return eligibility details ONLY if the order belongs to the customer."""
+    if order_id <= 0:
+        raise ValidationError("order_id must be a positive integer.")
+
+    order = get_order_by_id(db, order_id)
+    if order is None:
+        raise NotFoundError(f"Order #{order_id} was not found.")
+    if order.customer_id != customer_id:
+        raise AccessDeniedError("You do not have permission to view this order.")
+
+    return evaluate_return_eligibility(order)
+
+
+def _build_order_timeline(status: str) -> list[TrackingStepOut]:
+    """Build a visual step-by-step order lifecycle timeline for UI & AI responses."""
+    standard_steps = [
+        ("PLACED", "Order Placed"),
+        ("CONFIRMED", "Order Confirmed"),
+        ("SHIPPED", "Shipped"),
+        ("DELIVERED", "Delivered"),
+    ]
+
+    if status == "CANCELLED":
+        return [
+            TrackingStepOut(step="PLACED", label="Order Placed", completed=True, current=False),
+            TrackingStepOut(step="CANCELLED", label="Order Cancelled", completed=True, current=True),
+        ]
+
+    if status == "RETURNED":
+        return [
+            TrackingStepOut(step=code, label=label, completed=True, current=False)
+            for code, label in standard_steps
+        ] + [
+            TrackingStepOut(step="RETURNED", label="Returned", completed=True, current=True)
+        ]
+
+    order_rank = {"PLACED": 0, "CONFIRMED": 1, "SHIPPED": 2, "DELIVERED": 3}
+    current_idx = order_rank.get(status, 0)
+    return [
+        TrackingStepOut(
+            step=code,
+            label=label,
+            completed=idx <= current_idx,
+            current=idx == current_idx,
+        )
+        for idx, (code, label) in enumerate(standard_steps)
+    ]
+
+
+def get_order_tracking_service(
+    db: Session,
+    *,
+    customer_id: int,
+    order_id: int,
+) -> OrderTrackingOut:
+    """Return full order tracking timeline, cancellation status, and return eligibility."""
+    if order_id <= 0:
+        raise ValidationError("order_id must be a positive integer.")
+
+    order = get_order_by_id(db, order_id)
+    if order is None:
+        raise NotFoundError(f"Order #{order_id} was not found.")
+    if order.customer_id != customer_id:
+        raise AccessDeniedError("You do not have permission to access this order.")
+
+    serialized = _serialize_order(order)
+    estimated_delivery = None
+    if order.status in ("PLACED", "CONFIRMED", "SHIPPED"):
+        estimated_delivery = order.created_at + timedelta(days=4)
+
+    return OrderTrackingOut(
+        order_id=serialized.order_id,
+        customer_id=serialized.customer_id,
+        status=serialized.status,
+        total=serialized.total,
+        delivery_address=serialized.delivery_address,
+        created_at=serialized.created_at,
+        delivered_at=serialized.delivered_at,
+        estimated_delivery=estimated_delivery,
+        can_cancel=order.status in ("PLACED", "CONFIRMED"),
+        timeline=_build_order_timeline(order.status),
+        return_eligibility=evaluate_return_eligibility(order),
+        items=serialized.items,
+        return_request=serialized.return_request,
     )

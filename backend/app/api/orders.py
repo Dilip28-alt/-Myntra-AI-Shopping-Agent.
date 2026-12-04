@@ -9,16 +9,23 @@ from backend.app.api.dependencies import get_current_customer
 from backend.app.database import get_db
 from backend.app.models import Customer
 from backend.app.schemas.shopping import (
+    CheckoutCancelledOut,
     CheckoutSummaryOut,
     ConfirmCheckoutRequest,
     MyOrdersOut,
     OrderOut,
+    OrderTrackingOut,
+    ReturnEligibilityOut,
     ReturnOut,
     ReturnReasonBody,
 )
 from backend.app.services.order_service import (
+    cancel_order_service,
+    cancel_pending_checkout_service,
+    check_return_eligibility_service,
     confirm_checkout_service,
     get_my_orders_service,
+    get_order_tracking_service,
     get_pending_checkout_service,
     initiate_checkout_service,
     place_order_service,
@@ -71,6 +78,18 @@ def confirm_checkout_endpoint(
 
 
 @router.post(
+    "/checkout/cancel",
+    response_model=CheckoutCancelledOut,
+    summary="Cancel an active pending checkout without deleting cart items",
+)
+def cancel_checkout_endpoint(
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> CheckoutCancelledOut:
+    return cancel_pending_checkout_service(db, customer_id=current_customer.customer_id)
+
+
+@router.post(
     "/place",
     response_model=OrderOut,
     summary="Step 3: Place order (fails unless backend pending checkout is explicitly confirmed)",
@@ -97,6 +116,57 @@ def track_order_endpoint(
     current_customer: Customer = Depends(get_current_customer),
 ) -> OrderOut:
     return track_order_service(
+        db,
+        customer_id=current_customer.customer_id,
+        order_id=order_id,
+    )
+
+
+@router.get(
+    "/{order_id}/track",
+    response_model=OrderTrackingOut,
+    summary="Get full order tracking timeline, cancellation option, and return eligibility",
+)
+def order_tracking_timeline_endpoint(
+    order_id: int,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> OrderTrackingOut:
+    return get_order_tracking_service(
+        db,
+        customer_id=current_customer.customer_id,
+        order_id=order_id,
+    )
+
+
+@router.post(
+    "/{order_id}/cancel",
+    response_model=OrderOut,
+    summary="Cancel a PLACED or CONFIRMED order and restore product stock",
+)
+def cancel_order_endpoint(
+    order_id: int,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> OrderOut:
+    return cancel_order_service(
+        db,
+        customer_id=current_customer.customer_id,
+        order_id=order_id,
+    )
+
+
+@router.get(
+    "/{order_id}/return-eligibility",
+    response_model=ReturnEligibilityOut,
+    summary="Check whether a delivered order is within the 15-day return window",
+)
+def check_return_eligibility_endpoint(
+    order_id: int,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer),
+) -> ReturnEligibilityOut:
+    return check_return_eligibility_service(
         db,
         customer_id=current_customer.customer_id,
         order_id=order_id,

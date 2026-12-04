@@ -5,6 +5,7 @@ import { formatINR } from '../api/client';
 export default function OrderConfirmationCard({
   pendingCheckout,
   onConfirmAndPlace,
+  onCancelCheckout,
   confirming,
 }) {
   if (!pendingCheckout) return null;
@@ -68,17 +69,29 @@ export default function OrderConfirmationCard({
       {/* Explicit Customer Action */}
       <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <p className="text-[11px] text-myntra-muted">
-          You can click the button or reply <strong>&quot;Yes, confirm my order&quot;</strong> in chat.
+          Click Confirm or reply <strong>&quot;Yes, confirm my order&quot;</strong> in chat.
         </p>
-        <button
-          type="button"
-          disabled={confirming}
-          onClick={() => onConfirmAndPlace(pendingCheckout.confirmation_token)}
-          className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-myntra-pink px-4 py-2 text-xs font-extrabold text-white shadow-sm transition hover:bg-myntra-pinkDark disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          <CheckCircle2 className="h-4 w-4" />
-          {confirming ? 'Placing Order...' : 'Confirm & Place Order'}
-        </button>
+        <div className="flex items-center gap-2">
+          {onCancelCheckout && (
+            <button
+              type="button"
+              disabled={confirming}
+              onClick={onCancelCheckout}
+              className="rounded-lg border border-myntra-border bg-white px-3 py-2 text-xs font-bold text-myntra-ink transition hover:border-myntra-ink disabled:opacity-60"
+            >
+              Cancel
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={confirming}
+            onClick={() => onConfirmAndPlace(pendingCheckout.confirmation_token)}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-myntra-pink px-4 py-2 text-xs font-extrabold text-white shadow-sm transition hover:bg-myntra-pinkDark disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <CheckCircle2 className="h-4 w-4" />
+            {confirming ? 'Placing Order...' : 'Confirm & Place Order'}
+          </button>
+        </div>
       </div>
     </div>
   );

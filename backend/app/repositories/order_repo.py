@@ -33,7 +33,7 @@ def get_pending_checkout_by_customer(
 
 
 def get_order_by_id(db: Session, order_id: int) -> Order | None:
-    """Fetch an order with its items, products, and return record."""
+    """Fetch an order with its items, products, and return record (always fresh)."""
     stmt = (
         select(Order)
         .options(
@@ -41,6 +41,7 @@ def get_order_by_id(db: Session, order_id: int) -> Order | None:
             selectinload(Order.return_request),
         )
         .where(Order.order_id == order_id)
+        .execution_options(populate_existing=True)
     )
     return db.scalar(stmt)
 
