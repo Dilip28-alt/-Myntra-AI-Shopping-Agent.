@@ -11,9 +11,11 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from backend.app.api.admin import admin_router, support_router
 from backend.app.api.auth import router as auth_router
 from backend.app.api.cart import router as cart_router
 from backend.app.api.chat import router as chat_router
+from backend.app.api.notifications import router as notifications_router
 from backend.app.api.orders import router as orders_router
 from backend.app.api.products import router as products_router
 from backend.app.database import check_database_connection
@@ -21,9 +23,24 @@ from backend.app.utils.exceptions import ShoppingAppError
 
 app = FastAPI(
     title="Myntra AI Shopping Agent API",
-    description="Modular FastAPI backend with authenticated shopping tools backed by PostgreSQL.",
-    version="0.2.0",
+    description=(
+        "Full-stack FastAPI backend with authenticated shopping tools, Gemini AI agent, "
+        "MCP server, email automation, and admin monitoring backed by PostgreSQL."
+    ),
+    version="1.0.0",
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    """Day 7 security hardening: attach standard HTTP security headers to all responses."""
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 # Allow the Vite React frontend (Day 3) to call FastAPI during local development
 app.add_middleware(
@@ -66,3 +83,6 @@ app.include_router(products_router)
 app.include_router(cart_router)
 app.include_router(orders_router)
 app.include_router(chat_router)
+app.include_router(notifications_router)
+app.include_router(support_router)
+app.include_router(admin_router)

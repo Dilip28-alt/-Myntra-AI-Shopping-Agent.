@@ -6,13 +6,17 @@ An AI-powered natural-language fashion shopping assistant inspired by Myntra. Cu
 
 ---
 
-## Development Roadmap (Phase 1: Day 1 – Day 3)
+## Development Roadmap (Complete: Day 1 – Day 7)
 
 | Day | Scope | Status |
 | :--- | :--- | :--- |
-| **Day 1** | PostgreSQL Database Schema, SQLAlchemy Models, Initialization & Seed Script (100+ products, 20+ customers, 40+ orders), Verification Tests | Completed |
+| **Day 1** | PostgreSQL Database Schema, SQLAlchemy Models, Initialization & Seed Script (108 products, 25 customers, 48 orders), Verification Tests | Completed |
 | **Day 2** | Modular FastAPI Backend, 8 Authenticated Shopping Tools, Stock-Safe Checkout with Explicit Confirmation, API Endpoints & Tests | Completed |
 | **Day 3** | Gemini AI Agent with Tool Calling, Conversational Memory, Myntra-Inspired React + Vite + Tailwind CSS Chat UI, End-to-End Tests | Completed |
+| **Day 4** | Full Order Management: Cart Quantity/Clear, Live Stock Validation, Checkout/Order Cancellation with Stock Restore, Tracking Timeline & 15-Day Return Eligibility | Completed |
+| **Day 5** | Model Context Protocol (MCP) JSON-RPC 2.0 Server, Automated Order/Shipping/Return Emails & Inbound Email-Based Return Processing | Completed |
+| **Day 6** | React Admin Operations Dashboard: Order Fulfillment, Return Tracking, Live AI Chat Monitor, Analytics & Human Support Handoff Queue | Completed |
+| **Day 7** | Security Hardening, 30-Scenario AI Evaluation Suite, Full Automated Testing, Docker + Render/Vercel Deployment & Docs | Completed |
 
 ---
 
@@ -331,3 +335,31 @@ Then open `http://localhost:5173` in your browser!
 ```powershell
 pytest tests -v
 ```
+
+---
+
+## Phase 2 (Day 4 – Day 7)
+
+### Day 4 — Full Order Management
+- **Cart Controls & Live Stock Validation:** `PATCH /api/cart/items/{cart_item_id}`, `DELETE /api/cart`, `GET /api/cart/validate-stock`, plus interactive `−`/`+` quantity controls and live stock alerts in `CartSidebar.jsx`.
+- **Checkout & Order Cancellation:** `POST /api/orders/checkout/cancel` and `POST /api/orders/{order_id}/cancel` (atomically restores PostgreSQL `product_variants.stock` for `PLACED`/`CONFIRMED` orders).
+- **Live Order Tracking & Return Eligibility:** `GET /api/orders/{order_id}/track` (4-step timeline + estimated delivery + cancellation flag) and `GET /api/orders/{order_id}/return-eligibility` (exact remaining days in 15-day window), wired directly into `OrdersPanel.jsx`.
+
+### Day 5 — MCP Server & Automated Email Integration
+- **MCP Server (`mcp_server/server.py`):** JSON-RPC 2.0 stdio server exposing all authenticated Myntra shopping tools + email tools + catalog/policy resources (`myntra://catalog/categories`, `myntra://policy/returns`). Claude Desktop config template in `docs/claude_desktop_mcp_config.example.json`.
+- **Automated Emails (`backend/app/services/email_service.py`):** Automatic Order Confirmation emails, Shipping/Delivery updates, Return Confirmation/Rejection emails logged in `email_notifications` (supports both zero-config `EMAIL_MODE=log` and live TLS `EMAIL_MODE=smtp`).
+- **Email-Based Returns:** `POST /api/emails/inbound-return` authenticates customer by sender email, extracts `Order #<id>`, enforces all 15-day return rules, creates the return record, and sends an automated reply.
+
+### Day 6 — Admin Dashboard & Human Support Handoff
+- **Protected Admin APIs (`/api/admin/*`):** Secured with constant-time `X-Admin-Key` header verification (`dev-admin-key` in local dev): orders management (triggers shipping/delivery emails), return tracking, live AI chat monitoring (`chat_logs`), KPI analytics, automated email audit log, and human support handoff queue (`support_tickets`).
+- **Customer Human Support Handoff:** `POST /api/support/handoff` + AI tool `request_human_support` + one-click **Human Help** button in the chat UI.
+- **React Admin Dashboard (`frontend/src/components/AdminDashboard.jsx`):** Click the **Admin** button in the navbar to switch seamlessly between the Customer Shopping UI and Admin Operations Dashboard.
+
+### Day 7 — Security, 30 AI Evaluation Scenarios & Deployment
+- **Security Hardening:** HTTP security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cache-Control: no-store`), parameterized SQLAlchemy queries (SQL injection safe), forbidden tool argument blocking, Admin RBAC, and strict cross-customer ownership isolation.
+- **30-Scenario AI & Security Evaluation Suite:**
+  ```powershell
+  python evals/run_30_scenarios.py
+  pytest tests/test_day7_security_and_30_evals.py -v
+  ```
+- **Deployment:** Ready-to-deploy `Dockerfile.backend`, `Dockerfile.frontend`, `docker-compose.yml`, `render.yaml`, and full guide in `docs/DEPLOYMENT.md`.

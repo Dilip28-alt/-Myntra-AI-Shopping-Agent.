@@ -152,3 +152,67 @@ CREATE TABLE IF NOT EXISTS pending_checkouts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pending_checkouts_status ON pending_checkouts (status);
+
+-- 10. EMAIL NOTIFICATIONS (Day 5: Automated order, shipping & return emails)
+CREATE TABLE IF NOT EXISTS email_notifications (
+    notification_id SERIAL PRIMARY KEY,
+    customer_id     INTEGER      NOT NULL REFERENCES customers (customer_id) ON DELETE CASCADE,
+    order_id        INTEGER      REFERENCES orders (order_id) ON DELETE SET NULL,
+    event_type      VARCHAR(40)  NOT NULL,
+    recipient_email VARCHAR(255) NOT NULL,
+    subject         VARCHAR(255) NOT NULL,
+    body            TEXT         NOT NULL,
+    delivery_status VARCHAR(20)  NOT NULL DEFAULT 'LOGGED',
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT ck_email_notifications_valid_event CHECK (
+        event_type IN (
+            'ORDER_CONFIRMATION', 'SHIPPING_UPDATE', 'DELIVERY_UPDATE',
+            'RETURN_CONFIRMATION', 'RETURN_REJECTED', 'SUPPORT_HANDOFF'
+        )
+    ),
+    CONSTRAINT ck_email_notifications_valid_status CHECK (
+        delivery_status IN ('LOGGED', 'SENT', 'FAILED')
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_notifications_customer_id ON email_notifications (customer_id);
+CREATE INDEX IF NOT EXISTS idx_email_notifications_order_id ON email_notifications (order_id);
+CREATE INDEX IF NOT EXISTS idx_email_notifications_event_type ON email_notifications (event_type);
+
+-- 11. CHAT LOGS (Day 6: Admin AI chat monitoring & analytics)
+CREATE TABLE IF NOT EXISTS chat_logs (
+    log_id             SERIAL PRIMARY KEY,
+    customer_id        INTEGER      NOT NULL REFERENCES customers (customer_id) ON DELETE CASCADE,
+    session_id         VARCHAR(100) NOT NULL,
+    user_message       TEXT         NOT NULL,
+    ai_reply           TEXT         NOT NULL,
+    tools_called       VARCHAR(500) NOT NULL DEFAULT '',
+    escalated_to_human BOOLEAN      NOT NULL DEFAULT FALSE,
+    created_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_logs_customer_id ON chat_logs (customer_id);
+CREATE INDEX IF NOT EXISTS idx_chat_logs_session_id ON chat_logs (session_id);
+CREATE INDEX IF NOT EXISTS idx_chat_logs_created_at ON chat_logs (created_at);
+
+-- 12. SUPPORT TICKETS (Day 6: Human support handoff queue)
+CREATE TABLE IF NOT EXISTS support_tickets (
+    ticket_id        SERIAL PRIMARY KEY,
+    customer_id      INTEGER      NOT NULL REFERENCES customers (customer_id) ON DELETE CASCADE,
+    order_id         INTEGER      REFERENCES orders (order_id) ON DELETE SET NULL,
+    session_id       VARCHAR(100),
+    issue_summary    TEXT         NOT NULL,
+    priority         VARCHAR(20)  NOT NULL DEFAULT 'MEDIUM',
+    status           VARCHAR(20)  NOT NULL DEFAULT 'OPEN',
+    assigned_agent   VARCHAR(120),
+    resolution_notes TEXT,
+    created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT ck_support_tickets_valid_priority CHECK (priority IN ('LOW', 'MEDIUM', 'HIGH')),
+    CONSTRAINT ck_support_tickets_valid_status CHECK (status IN ('OPEN', 'IN_PROGRESS', 'RESOLVED'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets (status);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_customer_id ON support_tickets (customer_id);
