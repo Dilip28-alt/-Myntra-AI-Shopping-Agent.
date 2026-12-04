@@ -1,10 +1,12 @@
 import React from 'react';
-import { Package, RotateCcw, ShoppingBag, Sparkles, User } from 'lucide-react';
+import { Package, RotateCcw, Shield, ShoppingBag, Sparkles, User } from 'lucide-react';
 
 export default function Navbar({
   customer,
   cartCount,
   activeTab,
+  viewMode,
+  onToggleViewMode,
   onSelectTab,
   onResetChat,
 }) {
@@ -83,13 +85,27 @@ export default function Navbar({
             type="button"
             onClick={() => onSelectTab('orders')}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
-              activeTab === 'orders'
+              activeTab === 'orders' && viewMode === 'shop'
                 ? 'bg-myntra-ink text-white shadow-sm'
                 : 'border border-myntra-border bg-white text-myntra-ink hover:border-myntra-ink'
             }`}
           >
             <Package className="h-4 w-4" />
             <span className="hidden sm:inline">Orders</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleViewMode}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+              viewMode === 'admin'
+                ? 'bg-myntra-pink text-white shadow-sm'
+                : 'border border-myntra-border bg-white text-myntra-ink hover:border-myntra-pink hover:text-myntra-pink'
+            }`}
+            title="Switch between Customer Shopping UI and Admin Operations Dashboard"
+          >
+            <Shield className="h-4 w-4" />
+            <span className="hidden sm:inline">{viewMode === 'admin' ? 'Back to Shop' : 'Admin'}</span>
           </button>
         </div>
       </div>

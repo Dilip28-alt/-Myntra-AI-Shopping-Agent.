@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Bot,
   CheckCircle2,
+  Headphones,
   Loader2,
   Send,
   Sparkles,
@@ -11,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatINR } from './api/client';
+import AdminDashboard from './components/AdminDashboard';
 import CartSidebar from './components/CartSidebar';
 import Navbar from './components/Navbar';
 import OrderConfirmationCard from './components/OrderConfirmationCard';
@@ -46,9 +48,11 @@ export default function App() {
   const [loadingOrders, setLoadingOrders] = useState(false);
   const [pendingCheckout, setPendingCheckout] = useState(null);
   const [activeTab, setActiveTab] = useState('bag'); // 'bag' | 'orders'
+  const [viewMode, setViewMode] = useState('shop'); // 'shop' | 'admin'
 
   const [detailProduct, setDetailProduct] = useState(null);
   const [addingKey, setAddingKey] = useState(null);
+  const [updatingCartItemId, setUpdatingCartItemId] = useState(null);
   const [checkingOut, setCheckingOut] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState(null);
@@ -167,11 +171,49 @@ export default function App() {
     }
   }
 
+  async function handleUpdateCartQuantity(cartItemId, newQuantity) {
+    setError(null);
+    setUpdatingCartItemId(cartItemId);
+    try {
+      const updatedCart = await api.updateCartItem(cartItemId, newQuantity);
+      setCart(updatedCart);
+      setPendingCheckout(null);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setUpdatingCartItemId(null);
+    }
+  }
+
   async function handleRemoveCartItem(cartItemId) {
     setError(null);
+    setUpdatingCartItemId(cartItemId);
     try {
       const updatedCart = await api.removeCartItem(cartItemId);
       setCart(updatedCart);
+      setPendingCheckout(null);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setUpdatingCartItemId(null);
+    }
+  }
+
+  async function handleClearCart() {
+    setError(null);
+    try {
+      const updatedCart = await api.clearCart();
+      setCart(updatedCart);
+      setPendingCheckout(null);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleCancelCheckout() {
+    setError(null);
+    try {
+      await api.cancelCheckout();
       setPendingCheckout(null);
     } catch (err) {
       setError(err.message);
@@ -233,13 +275,40 @@ export default function App() {
     setError(null);
   }
 
+  async function handleRequestHumanSupport() {
+    setError(null);
+    try {
+      const ticket = await api.requestHumanSupport(
+        'Customer requested live human support assistance from the shopping chat.',
+        null,
+        sessionId,
+        'HIGH'
+      );
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `support-${Date.now()}`,
+          role: 'assistant',
+          text: `I've escalated your request to our human support team (Ticket #${ticket.ticket_id}, Priority: ${ticket.priority}). An agent will follow up shortly—you can also track it live inside the Admin Dashboard.`,
+        },
+      ]);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
   return (
     <div className="flex min-h-screen flex-col bg-myntra-surface">
       <Navbar
         customer={customer}
         cartCount={cart?.total_quantity || 0}
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        viewMode={viewMode}
+        onToggleViewMode={() => setViewMode((m) => (m === 'shop' ? 'admin' : 'shop'))}
+        onSelectTab={(tab) => {
+          setViewMode('shop');
+          setActiveTab(tab);
+        }}
         onResetChat={handleResetChat}
       />
 
@@ -262,27 +331,41 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Responsive Workspace */}
+      {/* Main Responsive Workspace (Shop View vs Admin Operations Dashboard) */}
+      {viewMode === 'admin' ? (
+        <AdminDashboard onError={setError} />
+      ) : (
       <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-4 p-4 sm:px-6 lg:grid-cols-12">
         {/* Left/Center: AI Chat Studio */}
         <section className="flex h-[calc(100vh-110px)] flex-col overflow-hidden rounded-2xl border border-myntra-border bg-white shadow-sm lg:col-span-8">
-          {/* Quick Prompts Bar */}
-          <div className="flex flex-wrap items-center gap-2 border-b border-myntra-border bg-myntra-surface/60 px-4 py-2.5">
-            <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-myntra-muted">
-              <Sparkles className="h-3.5 w-3.5 text-myntra-pink" />
-              Try asking:
-            </span>
-            {QUICK_PROMPTS.map((prompt) => (
-              <button
-                key={prompt}
-                type="button"
-                disabled={sending}
-                onClick={() => handleSendMessage(prompt)}
-                className="rounded-full border border-myntra-border bg-white px-3 py-1 text-xs font-medium text-myntra-ink transition hover:border-myntra-pink hover:text-myntra-pink disabled:opacity-50"
-              >
-                {prompt}
-              </button>
-            ))}
+          {/* Quick Prompts & Human Support Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-myntra-border bg-myntra-surface/60 px-4 py-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-myntra-muted">
+                <Sparkles className="h-3.5 w-3.5 text-myntra-pink" />
+                Try asking:
+              </span>
+              {QUICK_PROMPTS.map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  disabled={sending}
+                  onClick={() => handleSendMessage(prompt)}
+                  className="rounded-full border border-myntra-border bg-white px-3 py-1 text-xs font-medium text-myntra-ink transition hover:border-myntra-pink hover:text-myntra-pink disabled:opacity-50"
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={handleRequestHumanSupport}
+              className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-800 transition hover:bg-amber-100"
+              title="Escalate to a human support specialist"
+            >
+              <Headphones className="h-3 w-3" />
+              Human Help
+            </button>
           </div>
 
           {/* Chat Messages Stream */}
@@ -365,6 +448,7 @@ export default function App() {
                       <OrderConfirmationCard
                         pendingCheckout={msg.pendingCheckout}
                         onConfirmAndPlace={handleConfirmAndPlaceOrder}
+                        onCancelCheckout={handleCancelCheckout}
                         confirming={confirming}
                       />
                     )}
@@ -445,21 +529,27 @@ export default function App() {
             <CartSidebar
               cart={cart}
               pendingCheckout={pendingCheckout}
+              onUpdateQuantity={handleUpdateCartQuantity}
               onRemoveItem={handleRemoveCartItem}
+              onClearCart={handleClearCart}
               onInitiateCheckout={handleInitiateCheckout}
               onConfirmAndPlace={handleConfirmAndPlaceOrder}
+              onCancelCheckout={handleCancelCheckout}
               checkingOut={checkingOut}
               confirming={confirming}
+              updatingCartItemId={updatingCartItemId}
             />
           ) : (
             <OrdersPanel
               orders={orders}
               onRefresh={refreshOrders}
               loading={loadingOrders}
+              onError={setError}
             />
           )}
         </aside>
       </main>
+      )}
 
       {/* Product Detail Modal */}
       <ProductDetailModal

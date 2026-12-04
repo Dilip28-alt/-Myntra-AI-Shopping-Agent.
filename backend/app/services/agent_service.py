@@ -262,6 +262,96 @@ def build_gemini_tools() -> list[types.Tool]:
             description="List all orders belonging to the currently authenticated customer.",
             parameters=types.Schema(type=types.Type.OBJECT, properties={}),
         ),
+        types.FunctionDeclaration(
+            name="update_cart_item",
+            description="Update the quantity of an existing item in the customer's cart after stock validation.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "cart_item_id": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Cart item ID from view_cart.",
+                    ),
+                    "quantity": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="New desired quantity (1 to 10).",
+                    ),
+                },
+                required=["cart_item_id", "quantity"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="remove_from_cart",
+            description="Remove an item from the customer's shopping cart.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "cart_item_id": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Cart item ID from view_cart.",
+                    ),
+                },
+                required=["cart_item_id"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="validate_cart_stock",
+            description="Check every item in the customer's cart against live PostgreSQL stock.",
+            parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+        ),
+        types.FunctionDeclaration(
+            name="cancel_order",
+            description="Cancel a PLACED or CONFIRMED order owned by the customer and restore stock.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "order_id": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Numeric order ID to cancel.",
+                    ),
+                },
+                required=["order_id"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="check_return_eligibility",
+            description="Check whether an order is eligible for return under the 15-day delivery rule.",
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "order_id": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Numeric order ID to check return eligibility for.",
+                    ),
+                },
+                required=["order_id"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="request_human_support",
+            description=(
+                "Escalate the customer to a human support agent when they ask for human help, "
+                "report damaged/missing deliveries, or need manual exception handling."
+            ),
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "issue_summary": types.Schema(
+                        type=types.Type.STRING,
+                        description="Clear summary of the customer's issue.",
+                    ),
+                    "order_id": types.Schema(
+                        type=types.Type.INTEGER,
+                        description="Optional related order ID.",
+                    ),
+                    "priority": types.Schema(
+                        type=types.Type.STRING,
+                        description="Ticket priority: LOW, MEDIUM, or HIGH.",
+                    ),
+                },
+                required=["issue_summary"],
+            ),
+        ),
     ]
     return [types.Tool(function_declarations=declarations)]
 
@@ -570,7 +660,7 @@ class ShoppingAgentService:
                     elif call.name == "get_product":
                         selected_product_out = ProductDetailOut.model_validate(data)
                         session.last_selected_product_id = selected_product_out.product_id
-                    elif call.name in ("add_to_cart", "view_cart"):
+                    elif call.name in ("add_to_cart", "view_cart", "update_cart_item", "remove_from_cart", "clear_cart"):
                         cart_out = CartOut.model_validate(data)
                         if call.name == "add_to_cart" and call.args.get("size"):
                             session.last_requested_size = str(call.args["size"])
@@ -608,6 +698,22 @@ class ShoppingAgentService:
         )
         if len(session.history) > MAX_HISTORY_TURNS:
             session.history = session.history[-MAX_HISTORY_TURNS:]
+
+        # Day 6: Persist chat turn for Admin Chat Monitoring & Analytics
+        try:
+            from backend.app.services.admin_service import log_chat_turn
+
+            log_chat_turn(
+                ctx.db,
+                customer_id=ctx.customer_id,
+                session_id=session.session_id,
+                user_message=clean_message,
+                ai_reply=final_reply,
+                tool_calls_made=tool_calls_made,
+                escalated_to_human=("request_human_support" in tool_calls_made),
+            )
+        except Exception as exc:
+            logger.warning("Failed to persist chat log: %s", exc)
 
         return ChatResponse(
             session_id=session.session_id,

@@ -48,6 +48,15 @@ class Settings:
     gemini_model: str
     app_env: str
     log_level: str
+    # Day 5 Email Automation settings (defaults safely to database log mode when SMTP is unset)
+    email_mode: str = "log"
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = "noreply@myntra-ai-demo.local"
+    # Day 6 Admin access token (dev default clearly documented)
+    admin_api_key: str = "dev-admin-key"
 
 
 def get_settings() -> Settings:
@@ -66,4 +75,11 @@ def get_settings() -> Settings:
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
         app_env=os.getenv("APP_ENV", "development").strip(),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip(),
+        email_mode=os.getenv("EMAIL_MODE", "log").strip().lower(),
+        smtp_host=os.getenv("SMTP_HOST", "").strip(),
+        smtp_port=int(os.getenv("SMTP_PORT", "587")),
+        smtp_user=os.getenv("SMTP_USER", "").strip(),
+        smtp_password=os.getenv("SMTP_PASSWORD", "").strip(),
+        smtp_from_email=os.getenv("SMTP_FROM_EMAIL", "noreply@myntra-ai-demo.local").strip(),
+        admin_api_key=os.getenv("ADMIN_API_KEY", "dev-admin-key").strip(),
     )
