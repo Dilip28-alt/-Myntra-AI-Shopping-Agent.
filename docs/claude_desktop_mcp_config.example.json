@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "myntra-ai-shopping-agent": {
+      "command": "python",
+      "args": [
+        "C:/Users/kokke/.gemini/antigravity/scratch/myntra-ai-shopping-agent/mcp_server/server.py"
+      ],
+      "env": {
+        "MCP_CUSTOMER_ID": "1"
+      }
+    }
+  }
+}
