@@ -57,6 +57,7 @@ from backend.app.utils.exceptions import (
     OrderConfirmationRequiredError,
     ReturnNotEligibleError,
 )
+from tests.auth_helpers import issue_bearer_headers_for_customer
 
 client = TestClient(app)
 
@@ -98,12 +99,15 @@ def _cleanup_temp_product_and_orders(product_id: int, customer_ids: list[int]) -
 
 
 def test_fastapi_health_and_authenticated_me_endpoint() -> None:
-    """FastAPI starts cleanly, connects to PostgreSQL, and returns authenticated customer."""
+    """FastAPI starts cleanly, connects to PostgreSQL, and returns authenticated customer via JWT."""
     health = client.get("/health")
     assert health.status_code == 200
     assert health.json() == {"status": "ok", "database_connected": True}
 
-    me = client.get("/api/me")
+    # Unauthenticated /api/me must now return 401
+    assert client.get("/api/me").status_code == 401
+
+    me = client.get("/api/me", headers=issue_bearer_headers_for_customer(1))
     assert me.status_code == 200
     data = me.json()
     assert data["customer_id"] == 1
@@ -352,7 +356,7 @@ def test_customer_ownership_and_forbidden_tool_arguments(db_session: Session) ->
         track_order(ctx1, order_id=other_order.order_id)
 
     # Same check over HTTP endpoint -> HTTP 403
-    resp = client.get(f"/api/orders/{other_order.order_id}", headers={"X-Customer-Id": "1"})
+    resp = client.get(f"/api/orders/{other_order.order_id}", headers=issue_bearer_headers_for_customer(1))
     assert resp.status_code == 403
     assert resp.json()["error_code"] == "ACCESS_DENIED"
 
@@ -461,6 +465,6 @@ def test_fastapi_endpoints_search_and_checkout_rejection() -> None:
     assert body["total_matches"] >= 5
 
     # Placing an order directly via HTTP without confirmation must fail with 409
-    place_resp = client.post("/api/orders/place", headers={"X-Customer-Id": "15"})
+    place_resp = client.post("/api/orders/place", headers=issue_bearer_headers_for_customer(15))
     assert place_resp.status_code == 409
     assert place_resp.json()["error_code"] == "CONFIRMATION_REQUIRED"

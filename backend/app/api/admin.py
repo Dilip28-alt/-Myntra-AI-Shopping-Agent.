@@ -1,24 +1,27 @@
 """
-Day 6 Admin Dashboard & Customer Human Support Handoff API routers.
+Admin Dashboard & Customer Human Support Handoff API routers.
 
-Security:
-- Every `/api/admin/*` route requires a valid `X-Admin-Key` header verified
-  with constant-time comparison against `ADMIN_API_KEY` from `.env`.
-- Customer support handoff (`POST /api/support/handoff`) is scoped strictly to
-  the authenticated customer context (`get_current_customer`).
+Security (Upgraded in Phase 2):
+- Every `/api/admin/*` route requires an authenticated `ADMIN` user via
+  `Depends(require_admin_user)` (signed JWT + active PostgreSQL session + `role == 'ADMIN'`).
+- Ordinary `CUSTOMER` accounts receive HTTP `403 ACCESS_DENIED` on all admin routes.
+- Customer support handoff (`POST /api/support/handoff`) requires an authenticated
+  `CUSTOMER` session (`Depends(get_current_customer)`).
 """
 
 from __future__ import annotations
 
-import secrets
-
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from backend.app.api.dependencies import get_current_customer
-from backend.app.config import get_settings
+from backend.app.api.dependencies import get_current_customer, require_admin_user
 from backend.app.database import get_db
 from backend.app.models import Customer
+from backend.app.schemas.auth import (
+    CreatedInvitationOut,
+    CreateInvitationRequest,
+    InvitationCodeOut,
+)
 from backend.app.services.admin_service import (
     AdminAnalyticsOut,
     AdminOrderOut,
@@ -40,18 +43,15 @@ from backend.app.services.admin_service import (
     list_admin_support_tickets,
     list_all_notifications_admin,
 )
+from backend.app.services.auth_service import (
+    create_admin_invitation_service,
+    list_admin_invitations_service,
+    revoke_admin_invitation_service,
+)
 from backend.app.services.email_service import EmailNotificationOut
-from backend.app.utils.exceptions import AccessDeniedError
 
 admin_router = APIRouter(prefix="/api/admin", tags=["Admin Dashboard"])
 support_router = APIRouter(prefix="/api/support", tags=["Human Support Handoff"])
-
-
-def require_admin_key(x_admin_key: str | None = Header(default=None, alias="X-Admin-Key")) -> None:
-    """Verify the admin API key using constant-time comparison."""
-    expected = get_settings().admin_api_key
-    if not x_admin_key or not secrets.compare_digest(x_admin_key.strip(), expected):
-        raise AccessDeniedError("Valid X-Admin-Key header is required to access admin endpoints.")
 
 
 @support_router.post(
@@ -77,7 +77,7 @@ def customer_support_handoff(
 @admin_router.get(
     "/analytics",
     response_model=AdminAnalyticsOut,
-    dependencies=[Depends(require_admin_key)],
+    dependencies=[Depends(require_admin_user)],
     summary="Get live operational & AI analytics",
 )
 def admin_analytics_endpoint(db: Session = Depends(get_db)) -> AdminAnalyticsOut:
@@ -87,7 +87,7 @@ def admin_analytics_endpoint(db: Session = Depends(get_db)) -> AdminAnalyticsOut
 @admin_router.get(
     "/orders",
     response_model=list[AdminOrderOut],
-    dependencies=[Depends(require_admin_key)],
+    dependencies=[Depends(require_admin_user)],
     summary="List all orders for admin management",
 )
 def admin_orders_endpoint(
@@ -100,7 +100,7 @@ def admin_orders_endpoint(
 @admin_router.patch(
     "/orders/{order_id}/status",
     response_model=AdminOrderOut,
-    dependencies=[Depends(require_admin_key)],
+    dependencies=[Depends(require_admin_user)],
     summary="Update order status (triggers shipping/delivery email notifications)",
 )
 def admin_update_order_status_endpoint(
@@ -114,7 +114,7 @@ def admin_update_order_status_endpoint(
 @admin_router.get(
     "/returns",
     response_model=list[AdminReturnOut],
-    dependencies=[Depends(require_admin_key)],
+    dependencies=[Depends(require_admin_user)],
     summary="List all return requests",
 )
 def admin_returns_endpoint(
@@ -127,7 +127,7 @@ def admin_returns_endpoint(
 @admin_router.patch(
     "/returns/{return_id}/status",
     response_model=AdminReturnOut,
-    dependencies=[Depends(require_admin_key)],
+    dependencies=[Depends(require_admin_user)],
     summary="Advance return request status",
 )
 def admin_update_return_status_endpoint(
@@ -141,7 +141,7 @@ def admin_update_return_status_endpoint(
 @admin_router.get(
     "/chats",
     response_model=list[ChatLogOut],
-    dependencies=[Depends(require_admin_key)],
+    dependencies=[Depends(require_admin_user)],
     summary="Monitor AI shopping assistant conversations",
 )
 def admin_chats_endpoint(db: Session = Depends(get_db)) -> list[ChatLogOut]:
@@ -151,7 +151,7 @@ def admin_chats_endpoint(db: Session = Depends(get_db)) -> list[ChatLogOut]:
 @admin_router.get(
     "/support-tickets",
     response_model=list[SupportTicketOut],
-    dependencies=[Depends(require_admin_key)],
+    dependencies=[Depends(require_admin_user)],
     summary="List human support handoff tickets",
 )
 def admin_support_tickets_endpoint(
@@ -164,7 +164,7 @@ def admin_support_tickets_endpoint(
 @admin_router.patch(
     "/support-tickets/{ticket_id}",
     response_model=SupportTicketOut,
-    dependencies=[Depends(require_admin_key)],
+    dependencies=[Depends(require_admin_user)],
     summary="Assign agent or resolve a human support ticket",
 )
 def admin_update_support_ticket_endpoint(
@@ -184,8 +184,54 @@ def admin_update_support_ticket_endpoint(
 @admin_router.get(
     "/notifications",
     response_model=list[EmailNotificationOut],
-    dependencies=[Depends(require_admin_key)],
+    dependencies=[Depends(require_admin_user)],
     summary="Audit log of automated customer emails",
 )
 def admin_notifications_endpoint(db: Session = Depends(get_db)) -> list[EmailNotificationOut]:
     return list_all_notifications_admin(db)
+
+
+# ==============================================================================
+# Admin Invitation Code Management (Authenticated ADMINs Only)
+# ==============================================================================
+@admin_router.get(
+    "/invitations",
+    response_model=list[InvitationCodeOut],
+    dependencies=[Depends(require_admin_user)],
+    summary="List admin invitation codes (hashes/secrets never returned)",
+)
+def list_invitations_endpoint(db: Session = Depends(get_db)) -> list[InvitationCodeOut]:
+    return list_admin_invitations_service(db)
+
+
+@admin_router.post(
+    "/invitations",
+    response_model=CreatedInvitationOut,
+    status_code=201,
+    summary="Generate a new revocable admin invitation code",
+)
+def create_invitation_endpoint(
+    payload: CreateInvitationRequest,
+    db: Session = Depends(get_db),
+    current_admin: Customer = Depends(require_admin_user),
+) -> CreatedInvitationOut:
+    return create_admin_invitation_service(
+        db,
+        created_by_id=current_admin.customer_id,
+        label=payload.label,
+        max_uses=payload.max_uses,
+        expires_in_days=payload.expires_in_days,
+    )
+
+
+@admin_router.post(
+    "/invitations/{invite_id}/revoke",
+    response_model=InvitationCodeOut,
+    dependencies=[Depends(require_admin_user)],
+    summary="Immediately revoke an admin invitation code",
+)
+def revoke_invitation_endpoint(
+    invite_id: int,
+    db: Session = Depends(get_db),
+) -> InvitationCodeOut:
+    return revoke_admin_invitation_service(db, invite_id=invite_id)

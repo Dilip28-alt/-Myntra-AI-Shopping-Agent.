@@ -30,11 +30,25 @@ class NotFoundError(ShoppingAppError):
     error_code = "NOT_FOUND"
 
 
+class AuthenticationError(ShoppingAppError):
+    """Raised when credentials are invalid, missing, expired, or logged out."""
+
+    status_code = 401
+    error_code = "UNAUTHORIZED"
+
+
 class AccessDeniedError(ShoppingAppError):
     """Raised when a customer attempts to access or modify another customer's resource."""
 
     status_code = 403
     error_code = "ACCESS_DENIED"
+
+
+class ConflictError(ShoppingAppError):
+    """Raised on duplicate unique resources such as an already-registered email."""
+
+    status_code = 409
+    error_code = "CONFLICT"
 
 
 class ValidationError(ShoppingAppError):

@@ -40,6 +40,7 @@ from backend.app.services.agent_service import (
     is_explicit_order_confirmation,
 )
 from backend.app.tools.shopping_tools import ToolContext
+from tests.auth_helpers import issue_bearer_headers_for_customer
 
 client = TestClient(app)
 
@@ -295,10 +296,11 @@ def test_live_gemini_api_search_and_no_hallucination() -> None:
     if not settings.gemini_api_key or "your_gemini" in settings.gemini_api_key.lower():
         pytest.skip("GEMINI_API_KEY not configured for live integration test.")
 
+    headers = issue_bearer_headers_for_customer(1)
     # 1. Flagship natural-language search
     resp = client.post(
         "/api/chat",
-        headers={"X-Customer-Id": "1"},
+        headers=headers,
         json={"message": "I need a black formal shirt, size 40, under 1500 rupees."},
     )
     assert resp.status_code == 200, f"Unexpected status {resp.status_code}: {resp.text}"
@@ -311,7 +313,7 @@ def test_live_gemini_api_search_and_no_hallucination() -> None:
     # 2. Unavailable product -> AI must NOT invent products
     resp_unavail = client.post(
         "/api/chat",
-        headers={"X-Customer-Id": "1"},
+        headers=headers,
         json={
             "message": "Find me a glow-in-the-dark neon purple tuxedo in size 40 under 50 rupees.",
             "session_id": data["session_id"],

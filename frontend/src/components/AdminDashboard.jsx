@@ -1,11 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Ban,
   BarChart3,
   CheckCircle2,
+  Copy,
   Headphones,
+  KeyRound,
   Mail,
   MessageSquare,
   Package,
+  Plus,
   RefreshCw,
   RotateCcw,
   Shield,
@@ -18,8 +22,7 @@ const RETURN_STATUSES = ['REQUESTED', 'APPROVED', 'PICKED_UP', 'REFUNDED', 'REJE
 const TICKET_STATUSES = ['OPEN', 'IN_PROGRESS', 'RESOLVED'];
 
 export default function AdminDashboard({ onError }) {
-  const [adminKey, setAdminKey] = useState('dev-admin-key');
-  const [section, setSection] = useState('orders'); // orders | returns | chats | support | emails
+  const [section, setSection] = useState('orders'); // orders | returns | chats | support | emails | invites
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState(null);
 
@@ -30,19 +33,24 @@ export default function AdminDashboard({ onError }) {
   const [chats, setChats] = useState([]);
   const [tickets, setTickets] = useState([]);
   const [emails, setEmails] = useState([]);
+  const [invitations, setInvitations] = useState([]);
+  const [newInviteLabel, setNewInviteLabel] = useState('Team Admin Invite');
+  const [newInviteUses, setNewInviteUses] = useState(1);
+  const [freshInviteCode, setFreshInviteCode] = useState(null);
 
   const [ticketEdits, setTicketEdits] = useState({});
 
   async function loadDashboard() {
     setLoading(true);
     try {
-      const [ana, ord, ret, cht, tkt, eml] = await Promise.all([
-        api.admin.getAnalytics(adminKey),
-        api.admin.getOrders(adminKey, statusFilter),
-        api.admin.getReturns(adminKey),
-        api.admin.getChats(adminKey),
-        api.admin.getSupportTickets(adminKey),
-        api.admin.getNotifications(adminKey),
+      const [ana, ord, ret, cht, tkt, eml, inv] = await Promise.all([
+        api.admin.getAnalytics(),
+        api.admin.getOrders(statusFilter),
+        api.admin.getReturns(),
+        api.admin.getChats(),
+        api.admin.getSupportTickets(),
+        api.admin.getNotifications(),
+        api.admin.getInvitations(),
       ]);
       setAnalytics(ana);
       setOrders(ord);
@@ -50,6 +58,7 @@ export default function AdminDashboard({ onError }) {
       setChats(cht);
       setTickets(tkt);
       setEmails(eml);
+      setInvitations(inv);
     } catch (err) {
       onError?.(`Admin load failed: ${err.message}`);
     } finally {
@@ -68,10 +77,10 @@ export default function AdminDashboard({ onError }) {
 
   async function handleOrderStatusChange(orderId, newStatus) {
     try {
-      await api.admin.updateOrderStatus(adminKey, orderId, newStatus);
+      await api.admin.updateOrderStatus(orderId, newStatus);
       showToast(
         newStatus === 'SHIPPED' || newStatus === 'DELIVERED'
-          ? `Order #${orderId} updated to ${newStatus} & automated email sent!`
+          ? `Order #${orderId} updated to ${newStatus} & automated email triggered!`
           : `Order #${orderId} updated to ${newStatus}.`
       );
       await loadDashboard();
@@ -82,7 +91,7 @@ export default function AdminDashboard({ onError }) {
 
   async function handleReturnStatusChange(returnId, newStatus) {
     try {
-      await api.admin.updateReturnStatus(adminKey, returnId, newStatus);
+      await api.admin.updateReturnStatus(returnId, newStatus);
       showToast(`Return #${returnId} updated to ${newStatus}.`);
       await loadDashboard();
     } catch (err) {
@@ -93,12 +102,38 @@ export default function AdminDashboard({ onError }) {
   async function handleSaveTicket(ticket) {
     const draft = ticketEdits[ticket.ticket_id] || {};
     try {
-      await api.admin.updateSupportTicket(adminKey, ticket.ticket_id, {
+      await api.admin.updateSupportTicket(ticket.ticket_id, {
         status: draft.status ?? ticket.status,
-        assigned_agent: draft.assigned_agent ?? ticket.assigned_agent ?? 'Priya (Support Lead)',
+        assigned_agent: draft.assigned_agent ?? ticket.assigned_agent ?? 'Support Specialist',
         resolution_notes: draft.resolution_notes ?? ticket.resolution_notes ?? '',
       });
       showToast(`Support Ticket #${ticket.ticket_id} updated.`);
+      await loadDashboard();
+    } catch (err) {
+      onError?.(err.message);
+    }
+  }
+
+  async function handleCreateInvitation(e) {
+    e.preventDefault();
+    try {
+      const created = await api.admin.createInvitation({
+        label: newInviteLabel.trim() || 'Admin Invitation',
+        max_uses: Number(newInviteUses) || 1,
+        expires_in_days: 7,
+      });
+      setFreshInviteCode(created.raw_code);
+      showToast('New admin invitation code generated! Copy it now.');
+      await loadDashboard();
+    } catch (err) {
+      onError?.(err.message);
+    }
+  }
+
+  async function handleRevokeInvitation(inviteId) {
+    try {
+      await api.admin.revokeInvitation(inviteId);
+      showToast(`Invitation #${inviteId} revoked.`);
       await loadDashboard();
     } catch (err) {
       onError?.(err.message);
@@ -124,14 +159,6 @@ export default function AdminDashboard({ onError }) {
         </div>
 
         <div className="flex items-center gap-2">
-          <input
-            type="password"
-            value={adminKey}
-            onChange={(e) => setAdminKey(e.target.value)}
-            placeholder="X-Admin-Key"
-            className="w-36 rounded-lg border border-myntra-border px-2.5 py-1.5 text-xs focus:border-myntra-pink focus:outline-none"
-            title="Admin API Key (dev default: dev-admin-key)"
-          />
           <button
             type="button"
             onClick={loadDashboard}
@@ -171,6 +198,7 @@ export default function AdminDashboard({ onError }) {
           { id: 'chats', label: `AI Chat Monitor (${chats.length})`, icon: MessageSquare },
           { id: 'support', label: `Human Support (${tickets.length})`, icon: Headphones },
           { id: 'emails', label: `Email Log (${emails.length})`, icon: Mail },
+          { id: 'invites', label: `Admin Invites (${invitations.length})`, icon: KeyRound },
         ].map((tab) => {
           const Icon = tab.icon;
           const active = section === tab.id;
@@ -491,6 +519,123 @@ export default function AdminDashboard({ onError }) {
                 </div>
               ))
             )}
+          </div>
+        )}
+
+        {/* 6. ADMIN INVITATION CODES */}
+        {section === 'invites' && (
+          <div className="space-y-4 p-4">
+            <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+              <div>
+                <h3 className="text-sm font-extrabold text-myntra-ink">
+                  Admin Invitation Codes (Hashed &amp; Revocable)
+                </h3>
+                <p className="text-xs text-myntra-muted">
+                  Generate single- or limited-use codes required on the Admin Register page.
+                </p>
+              </div>
+            </div>
+
+            <form
+              onSubmit={handleCreateInvitation}
+              className="grid grid-cols-1 gap-2 rounded-xl border border-myntra-border bg-myntra-surface/60 p-3 sm:grid-cols-4"
+            >
+              <input
+                type="text"
+                value={newInviteLabel}
+                onChange={(e) => setNewInviteLabel(e.target.value)}
+                placeholder="Label (e.g. Support Manager)"
+                className="rounded-lg border border-myntra-border bg-white px-3 py-1.5 text-xs sm:col-span-2"
+              />
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={newInviteUses}
+                onChange={(e) => setNewInviteUses(e.target.value)}
+                className="rounded-lg border border-myntra-border bg-white px-3 py-1.5 text-xs"
+                title="Maximum uses"
+              />
+              <button
+                type="submit"
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-myntra-pink px-3 py-1.5 text-xs font-extrabold text-white hover:bg-myntra-pinkDark"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Generate Code
+              </button>
+            </form>
+
+            {freshInviteCode && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50 p-3 text-xs">
+                <div>
+                  <p className="font-extrabold text-emerald-900">
+                    New Invitation Code (copy now — shown once!):
+                  </p>
+                  <code className="mt-1 block font-mono text-sm font-bold text-emerald-800">
+                    {freshInviteCode}
+                  </code>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(freshInviteCode);
+                    showToast('Invitation code copied to clipboard!');
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-800"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Copy Code
+                </button>
+              </div>
+            )}
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-myntra-border bg-myntra-surface/60 text-[11px] uppercase text-myntra-muted">
+                  <tr>
+                    <th className="px-3 py-2">Prefix</th>
+                    <th className="px-3 py-2">Label</th>
+                    <th className="px-3 py-2">Usage</th>
+                    <th className="px-3 py-2">Status</th>
+                    <th className="px-3 py-2">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-myntra-border">
+                  {invitations.map((inv) => (
+                    <tr key={inv.invite_id}>
+                      <td className="px-3 py-2 font-mono font-bold">{inv.code_prefix}***</td>
+                      <td className="px-3 py-2 font-semibold">{inv.label}</td>
+                      <td className="px-3 py-2">
+                        {inv.uses_count} / {inv.max_uses}
+                      </td>
+                      <td className="px-3 py-2">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                            inv.is_active
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-gray-200 text-gray-600'
+                          }`}
+                        >
+                          {inv.revoked_at ? 'REVOKED' : inv.is_active ? 'ACTIVE' : 'USED / EXPIRED'}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2">
+                        {inv.is_active && (
+                          <button
+                            type="button"
+                            onClick={() => handleRevokeInvitation(inv.invite_id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100"
+                          >
+                            <Ban className="h-3 w-3" />
+                            Revoke
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>

@@ -44,17 +44,59 @@ CREATE TABLE IF NOT EXISTS product_variants (
 CREATE INDEX IF NOT EXISTS idx_product_variants_product_id ON product_variants (product_id);
 CREATE INDEX IF NOT EXISTS idx_product_variants_size ON product_variants (size);
 
--- 3. CUSTOMERS
+-- 3. CUSTOMERS (Unified CUSTOMER / ADMIN accounts with bcrypt password hashes)
 CREATE TABLE IF NOT EXISTS customers (
     customer_id      SERIAL PRIMARY KEY,
     name             VARCHAR(120) NOT NULL,
     email            VARCHAR(255) NOT NULL UNIQUE,
     phone            VARCHAR(20)  NOT NULL,
-    city             VARCHAR(100) NOT NULL,
-    delivery_address TEXT         NOT NULL
+    city             VARCHAR(100) NOT NULL DEFAULT 'Bengaluru',
+    delivery_address TEXT         NOT NULL DEFAULT '',
+    password_hash    VARCHAR(255),
+    role             VARCHAR(20)  NOT NULL DEFAULT 'CUSTOMER',
+    is_active        BOOLEAN      NOT NULL DEFAULT TRUE,
+    created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT ck_customers_valid_role CHECK (role IN ('CUSTOMER', 'ADMIN'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_customers_city ON customers (city);
+CREATE INDEX IF NOT EXISTS idx_customers_role ON customers (role);
+
+-- 3B. ADMIN INVITATION CODES (Phase 2: Hashed, revocable codes for Admin Register)
+CREATE TABLE IF NOT EXISTS admin_invitation_codes (
+    invite_id     SERIAL PRIMARY KEY,
+    code_hash     VARCHAR(128) NOT NULL UNIQUE,
+    code_prefix   VARCHAR(20)  NOT NULL,
+    label         VARCHAR(120) NOT NULL DEFAULT 'Admin Invitation',
+    created_by_id INTEGER      REFERENCES customers (customer_id) ON DELETE SET NULL,
+    max_uses      INTEGER      NOT NULL DEFAULT 1,
+    uses_count    INTEGER      NOT NULL DEFAULT 0,
+    expires_at    TIMESTAMPTZ,
+    revoked_at    TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT ck_admin_invites_max_uses_positive CHECK (max_uses >= 1),
+    CONSTRAINT ck_admin_invites_uses_bounds CHECK (uses_count >= 0 AND uses_count <= max_uses)
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_invites_code_hash ON admin_invitation_codes (code_hash);
+
+-- 3C. AUTH SESSIONS (Phase 2: Server-side JWT session tracking & logout revocation)
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    session_id SERIAL PRIMARY KEY,
+    jti        VARCHAR(64) NOT NULL UNIQUE,
+    user_id    INTEGER     NOT NULL REFERENCES customers (customer_id) ON DELETE CASCADE,
+    role       VARCHAR(20) NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT ck_auth_sessions_valid_role CHECK (role IN ('CUSTOMER', 'ADMIN'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_jti ON auth_sessions (jti);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_id ON auth_sessions (user_id);
 
 -- 4. CARTS (One active cart per customer)
 CREATE TABLE IF NOT EXISTS carts (

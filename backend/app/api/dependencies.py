@@ -1,50 +1,102 @@
 """
-FastAPI dependencies for database sessions and authenticated customer context.
+Phase 2 Strict JWT + Server-Side Session Authentication Dependencies.
 
-Development Authentication Notice (Documented Limitation for Phase 1):
-- For Phase 1 development and automated testing, requests are authenticated via
-  the optional `X-Customer-Id` HTTP header, defaulting to sample customer #1
-  (`Aarav Sharma`, `aarav.sharma@example.com`).
-- IMPORTANT: This is a development-only shortcut so you can test the full shopping
-  flow locally without building a login/signup system yet. In production, this
-  dependency would validate a signed JWT / OAuth2 bearer token or HTTP-only session
-  cookie and derive `customer_id` exclusively from verified session claims.
-- Even in development mode, customer identity ALWAYS comes from this backend
-  dependency — NEVER from AI tool arguments or request bodies.
+Security Guarantees:
+- Automatic login as Aarav Sharma (`DEFAULT_DEV_CUSTOMER_ID = 1`) has been REMOVED.
+- Insecure reliance on `X-Customer-Id` headers has been REMOVED.
+- Every protected route requires a valid `Authorization: Bearer <jwt>` token.
+- Each token's `jti` is verified against PostgreSQL `auth_sessions` (enforcing
+  instant server-side revocation on logout and expiration).
+- Role-based authorization (`CUSTOMER` vs `ADMIN`) is strictly enforced on the backend.
+- Customer ID is ALWAYS derived from the verified token — NEVER from request bodies
+  or AI tool arguments.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from fastapi import Depends, Header
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.database import get_db
-from backend.app.models import Customer
-from backend.app.repositories.order_repo import get_customer_by_id
+from backend.app.models import AuthSession, Customer
 from backend.app.tools.shopping_tools import ToolContext
-from backend.app.utils.exceptions import NotFoundError, ValidationError
+from backend.app.utils.exceptions import AccessDeniedError, AuthenticationError
+from backend.app.utils.security import decode_access_token
 
-DEFAULT_DEV_CUSTOMER_ID = 1
+
+def extract_bearer_token(authorization: str | None = Header(default=None, alias="Authorization")) -> str:
+    """Extract JWT token from `Authorization: Bearer <token>` header."""
+    if not authorization:
+        raise AuthenticationError("Authentication required. Please log in to continue.")
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise AuthenticationError("Invalid Authorization header format. Expected 'Bearer <token>'.")
+    return parts[1].strip()
+
+
+def get_current_session_and_user(
+    token: str = Depends(extract_bearer_token),
+    db: Session = Depends(get_db),
+) -> tuple[AuthSession, Customer]:
+    """Verify JWT signature, expiry, PostgreSQL session revocation status, and active user."""
+    payload = decode_access_token(token)
+    jti = str(payload["jti"])
+    user_id = int(payload["sub"])
+
+    session_row = db.scalar(select(AuthSession).where(AuthSession.jti == jti))
+    if session_row is None:
+        raise AuthenticationError("Session not found. Please log in again.")
+    if session_row.revoked_at is not None:
+        raise AuthenticationError("Session has been logged out. Please log in again.")
+
+    now = datetime.now(timezone.utc)
+    expires_at = session_row.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if now > expires_at:
+        raise AuthenticationError("Session has expired. Please log in again.")
+
+    user = db.get(Customer, user_id)
+    if user is None or not user.is_active:
+        raise AuthenticationError("Authenticated user account is no longer active.")
+
+    return session_row, user
+
+
+def get_current_user(
+    session_and_user: tuple[AuthSession, Customer] = Depends(get_current_session_and_user),
+) -> Customer:
+    """Return any authenticated user (`CUSTOMER` or `ADMIN`)."""
+    _, user = session_and_user
+    return user
 
 
 def get_current_customer(
-    db: Session = Depends(get_db),
-    x_customer_id: int | None = Header(default=None, alias="X-Customer-Id"),
+    session_and_user: tuple[AuthSession, Customer] = Depends(get_current_session_and_user),
 ) -> Customer:
-    """Resolve the currently authenticated customer from backend request headers."""
-    customer_id = x_customer_id if x_customer_id is not None else DEFAULT_DEV_CUSTOMER_ID
-    if customer_id <= 0:
-        raise ValidationError("Invalid authenticated customer ID.")
+    """Require an authenticated `CUSTOMER` account for customer shopping routes."""
+    _, user = session_and_user
+    if user.role != "CUSTOMER":
+        raise AccessDeniedError("Customer account required for shopping actions.")
+    return user
 
-    customer = get_customer_by_id(db, customer_id)
-    if customer is None:
-        raise NotFoundError(f"Authenticated customer {customer_id} does not exist.")
-    return customer
+
+def require_admin_user(
+    session_and_user: tuple[AuthSession, Customer] = Depends(get_current_session_and_user),
+) -> Customer:
+    """Require an authenticated `ADMIN` account for all `/api/admin/*` endpoints."""
+    _, user = session_and_user
+    if user.role != "ADMIN":
+        raise AccessDeniedError("Administrator privileges are required to access this resource.")
+    return user
 
 
 def get_tool_context(
     db: Session = Depends(get_db),
     current_customer: Customer = Depends(get_current_customer),
 ) -> ToolContext:
-    """Build a trusted `ToolContext` bound to the authenticated customer."""
+    """Build a trusted `ToolContext` bound strictly to the authenticated customer's JWT session."""
     return ToolContext(db=db, customer_id=current_customer.customer_id)

@@ -25,6 +25,7 @@ class CustomerOut(BaseModel):
     phone: str
     city: str
     delivery_address: str
+    role: str = "CUSTOMER"
 
 
 class VariantOut(BaseModel):

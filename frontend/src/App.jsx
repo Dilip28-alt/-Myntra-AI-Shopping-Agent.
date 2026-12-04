@@ -11,8 +11,9 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { api, formatINR } from './api/client';
+import { api, clearAuthToken, formatINR, getAuthToken } from './api/client';
 import AdminDashboard from './components/AdminDashboard';
+import AuthPage from './components/AuthPage';
 import CartSidebar from './components/CartSidebar';
 import Navbar from './components/Navbar';
 import OrderConfirmationCard from './components/OrderConfirmationCard';
@@ -37,7 +38,9 @@ const WELCOME_MESSAGE = {
 };
 
 export default function App() {
-  const [customer, setCustomer] = useState(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [user, setUser] = useState(null);
+
   const [sessionId, setSessionId] = useState(null);
   const [messages, setMessages] = useState([WELCOME_MESSAGE]);
   const [input, setInput] = useState('');
@@ -48,7 +51,6 @@ export default function App() {
   const [loadingOrders, setLoadingOrders] = useState(false);
   const [pendingCheckout, setPendingCheckout] = useState(null);
   const [activeTab, setActiveTab] = useState('bag'); // 'bag' | 'orders'
-  const [viewMode, setViewMode] = useState('shop'); // 'shop' | 'admin'
 
   const [detailProduct, setDetailProduct] = useState(null);
   const [addingKey, setAddingKey] = useState(null);
@@ -59,32 +61,77 @@ export default function App() {
 
   const chatBottomRef = useRef(null);
 
-  // Load authenticated dev customer, cart, pending checkout, and orders on mount
+  // Restore existing verified JWT session on page load (NEVER auto-login as Aarav Sharma)
   useEffect(() => {
-    async function bootstrap() {
+    async function restoreSession() {
+      const token = getAuthToken();
+      if (!token) {
+        setAuthChecking(false);
+        return;
+      }
       try {
-        const [meData, cartData, pendingData, ordersData] = await Promise.all([
-          api.getMe(),
+        const me = await api.auth.me();
+        setUser(me);
+      } catch {
+        clearAuthToken();
+        setUser(null);
+      } finally {
+        setAuthChecking(false);
+      }
+    }
+    restoreSession();
+  }, []);
+
+  // Load shopper data ONLY when authenticated as a CUSTOMER
+  useEffect(() => {
+    if (!user || user.role !== 'CUSTOMER') return;
+    async function loadCustomerData() {
+      try {
+        const [cartData, pendingData, ordersData] = await Promise.all([
           api.getCart(),
           api.getPendingCheckout(),
           api.getMyOrders(),
         ]);
-        setCustomer(meData);
         setCart(cartData);
         setPendingCheckout(pendingData);
         setOrders(ordersData.orders || []);
       } catch (err) {
-        setError(
-          `Could not connect to FastAPI backend: ${err.message}. Make sure uvicorn is running on port 8000.`
-        );
+        setError(err.message);
       }
     }
-    bootstrap();
-  }, []);
+    loadCustomerData();
+  }, [user]);
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, sending]);
+
+  function handleAuthSuccess(loggedInUser) {
+    setError(null);
+    setSessionId(null);
+    setMessages([WELCOME_MESSAGE]);
+    setCart(null);
+    setOrders([]);
+    setPendingCheckout(null);
+    setActiveTab('bag');
+    setUser(loggedInUser);
+  }
+
+  async function handleLogout() {
+    try {
+      await api.auth.logout();
+    } catch {
+      // Clear local session even if server token already expired
+    }
+    clearAuthToken();
+    setUser(null);
+    setSessionId(null);
+    setMessages([WELCOME_MESSAGE]);
+    setCart(null);
+    setOrders([]);
+    setPendingCheckout(null);
+    setError(null);
+  }
 
   async function refreshOrders() {
     setLoadingOrders(true);
@@ -162,7 +209,7 @@ export default function App() {
     try {
       const updatedCart = await api.addToCart(productId, size, quantity);
       setCart(updatedCart);
-      setPendingCheckout(null); // Backend cancels stale pending checkout when cart changes
+      setPendingCheckout(null);
       setActiveTab('bag');
     } catch (err) {
       setError(err.message);
@@ -255,7 +302,7 @@ export default function App() {
           role: 'assistant',
           text: `Your order #${placed.order_id} has been confirmed and placed for ${formatINR(
             placed.total
-          )}!`,
+          )}! An order confirmation email has been triggered to ${user.email}.`,
           placedOrder: placed,
         },
       ]);
@@ -289,7 +336,7 @@ export default function App() {
         {
           id: `support-${Date.now()}`,
           role: 'assistant',
-          text: `I've escalated your request to our human support team (Ticket #${ticket.ticket_id}, Priority: ${ticket.priority}). An agent will follow up shortly—you can also track it live inside the Admin Dashboard.`,
+          text: `I've escalated your request to our human support team (Ticket #${ticket.ticket_id}, Priority: ${ticket.priority}). An agent will follow up shortly.`,
         },
       ]);
     } catch (err) {
@@ -297,19 +344,31 @@ export default function App() {
     }
   }
 
+  if (authChecking) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-myntra-surface">
+        <div className="inline-flex items-center gap-2 rounded-2xl border border-myntra-border bg-white px-5 py-3 text-sm font-bold text-myntra-ink shadow-sm">
+          <Loader2 className="h-4 w-4 animate-spin text-myntra-pink" />
+          Verifying session...
+        </div>
+      </div>
+    );
+  }
+
+  // Unauthenticated -> Show the 4-Option Authentication Page
+  if (!user) {
+    return <AuthPage onAuthSuccess={handleAuthSuccess} />;
+  }
+
   return (
     <div className="flex min-h-screen flex-col bg-myntra-surface">
       <Navbar
-        customer={customer}
+        user={user}
         cartCount={cart?.total_quantity || 0}
         activeTab={activeTab}
-        viewMode={viewMode}
-        onToggleViewMode={() => setViewMode((m) => (m === 'shop' ? 'admin' : 'shop'))}
-        onSelectTab={(tab) => {
-          setViewMode('shop');
-          setActiveTab(tab);
-        }}
+        onSelectTab={setActiveTab}
         onResetChat={handleResetChat}
+        onLogout={handleLogout}
       />
 
       {/* Global Error Banner */}
@@ -331,227 +390,219 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Responsive Workspace (Shop View vs Admin Operations Dashboard) */}
-      {viewMode === 'admin' ? (
+      {/* Role-Based Routing: ADMIN -> Admin Dashboard, CUSTOMER -> Shopping Assistant */}
+      {user.role === 'ADMIN' ? (
         <AdminDashboard onError={setError} />
       ) : (
-      <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-4 p-4 sm:px-6 lg:grid-cols-12">
-        {/* Left/Center: AI Chat Studio */}
-        <section className="flex h-[calc(100vh-110px)] flex-col overflow-hidden rounded-2xl border border-myntra-border bg-white shadow-sm lg:col-span-8">
-          {/* Quick Prompts & Human Support Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-myntra-border bg-myntra-surface/60 px-4 py-2.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-myntra-muted">
-                <Sparkles className="h-3.5 w-3.5 text-myntra-pink" />
-                Try asking:
-              </span>
-              {QUICK_PROMPTS.map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  disabled={sending}
-                  onClick={() => handleSendMessage(prompt)}
-                  className="rounded-full border border-myntra-border bg-white px-3 py-1 text-xs font-medium text-myntra-ink transition hover:border-myntra-pink hover:text-myntra-pink disabled:opacity-50"
-                >
-                  {prompt}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={handleRequestHumanSupport}
-              className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-800 transition hover:bg-amber-100"
-              title="Escalate to a human support specialist"
-            >
-              <Headphones className="h-3 w-3" />
-              Human Help
-            </button>
-          </div>
-
-          {/* Chat Messages Stream */}
-          <div className="thin-scrollbar flex-1 space-y-5 overflow-y-auto p-4 sm:p-5">
-            {messages.map((msg) => {
-              const isUser = msg.role === 'user';
-              return (
-                <div
-                  key={msg.id}
-                  className={`flex gap-3 ${isUser ? 'justify-end' : 'justify-start'}`}
-                >
-                  {!isUser && (
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-myntra-blush text-myntra-pink">
-                      <Bot className="h-4 w-4" />
-                    </div>
-                  )}
-
-                  <div
-                    className={`max-w-[92%] space-y-3 sm:max-w-[85%] ${
-                      isUser ? 'items-end' : 'items-start'
-                    }`}
+        <main className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-4 p-4 sm:px-6 lg:grid-cols-12">
+          {/* Left/Center: AI Chat Studio */}
+          <section className="flex h-[calc(100vh-110px)] flex-col overflow-hidden rounded-2xl border border-myntra-border bg-white shadow-sm lg:col-span-8">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-myntra-border bg-myntra-surface/60 px-4 py-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-myntra-muted">
+                  <Sparkles className="h-3.5 w-3.5 text-myntra-pink" />
+                  Try asking:
+                </span>
+                {QUICK_PROMPTS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    disabled={sending}
+                    onClick={() => handleSendMessage(prompt)}
+                    className="rounded-full border border-myntra-border bg-white px-3 py-1 text-xs font-medium text-myntra-ink transition hover:border-myntra-pink hover:text-myntra-pink disabled:opacity-50"
                   >
-                    {/* Message Text Bubble */}
-                    <div
-                      className={`whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm leading-relaxed ${
-                        isUser
-                          ? 'rounded-tr-sm bg-myntra-pink text-white shadow-sm'
-                          : msg.isError
-                          ? 'rounded-tl-sm border border-red-200 bg-red-50 text-red-700'
-                          : 'rounded-tl-sm border border-myntra-border bg-myntra-surface/70 text-myntra-ink'
-                      }`}
-                    >
-                      {msg.text}
-                    </div>
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={handleRequestHumanSupport}
+                className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-800 transition hover:bg-amber-100"
+                title="Escalate to a human support specialist"
+              >
+                <Headphones className="h-3 w-3" />
+                Human Help
+              </button>
+            </div>
 
-                    {/* Tool-Call Transparency Pills (Helpful for Project Reviews!) */}
-                    {!isUser && msg.toolCalls && msg.toolCalls.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {msg.toolCalls.map((tool, i) => (
-                          <span
-                            key={`${tool}-${i}`}
-                            className="inline-flex items-center gap-1 rounded-md border border-myntra-border bg-white px-2 py-0.5 text-[10px] font-semibold text-myntra-muted"
-                          >
-                            <Wrench className="h-2.5 w-2.5 text-myntra-pink" />
-                            {tool}
-                          </span>
-                        ))}
+            {/* Chat Stream */}
+            <div className="thin-scrollbar flex-1 space-y-5 overflow-y-auto p-4 sm:p-5">
+              {messages.map((msg) => {
+                const isUser = msg.role === 'user';
+                return (
+                  <div
+                    key={msg.id}
+                    className={`flex gap-3 ${isUser ? 'justify-end' : 'justify-start'}`}
+                  >
+                    {!isUser && (
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-myntra-blush text-myntra-pink">
+                        <Bot className="h-4 w-4" />
                       </div>
                     )}
 
-                    {/* Inline Product Search Result Cards */}
-                    {msg.products && msg.products.length > 0 && (
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                        {msg.products.map((product) => (
+                    <div
+                      className={`max-w-[92%] space-y-3 sm:max-w-[85%] ${
+                        isUser ? 'items-end' : 'items-start'
+                      }`}
+                    >
+                      <div
+                        className={`whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                          isUser
+                            ? 'rounded-tr-sm bg-myntra-pink text-white shadow-sm'
+                            : msg.isError
+                            ? 'rounded-tl-sm border border-red-200 bg-red-50 text-red-700'
+                            : 'rounded-tl-sm border border-myntra-border bg-myntra-surface/70 text-myntra-ink'
+                        }`}
+                      >
+                        {msg.text}
+                      </div>
+
+                      {!isUser && msg.toolCalls && msg.toolCalls.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {msg.toolCalls.map((tool, i) => (
+                            <span
+                              key={`${tool}-${i}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-myntra-border bg-white px-2 py-0.5 text-[10px] font-semibold text-myntra-muted"
+                            >
+                              <Wrench className="h-2.5 w-2.5 text-myntra-pink" />
+                              {tool}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {msg.products && msg.products.length > 0 && (
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          {msg.products.map((product) => (
+                            <ProductCard
+                              key={product.product_id}
+                              product={product}
+                              onViewDetails={handleViewDetails}
+                              onAddToCart={handleAddToCart}
+                              addingKey={addingKey}
+                            />
+                          ))}
+                        </div>
+                      )}
+
+                      {msg.selectedProduct && (
+                        <div className="max-w-sm">
                           <ProductCard
-                            key={product.product_id}
-                            product={product}
+                            product={msg.selectedProduct}
                             onViewDetails={handleViewDetails}
                             onAddToCart={handleAddToCart}
                             addingKey={addingKey}
                           />
-                        ))}
-                      </div>
-                    )}
-
-                    {/* Inline Single Product Detail Card */}
-                    {msg.selectedProduct && (
-                      <div className="max-w-sm">
-                        <ProductCard
-                          product={msg.selectedProduct}
-                          onViewDetails={handleViewDetails}
-                          onAddToCart={handleAddToCart}
-                          addingKey={addingKey}
-                        />
-                      </div>
-                    )}
-
-                    {/* Inline Pending Order Confirmation Card */}
-                    {msg.pendingCheckout && !msg.placedOrder && (
-                      <OrderConfirmationCard
-                        pendingCheckout={msg.pendingCheckout}
-                        onConfirmAndPlace={handleConfirmAndPlaceOrder}
-                        onCancelCheckout={handleCancelCheckout}
-                        confirming={confirming}
-                      />
-                    )}
-
-                    {/* Inline Order Placed Success Receipt */}
-                    {msg.placedOrder && (
-                      <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
-                        <div className="flex items-center gap-2 font-extrabold text-emerald-800">
-                          <CheckCircle2 className="h-4 w-4" />
-                          Order #{msg.placedOrder.order_id} Confirmed!
                         </div>
-                        <p className="mt-1">
-                          Total Paid: <strong>{formatINR(msg.placedOrder.total)}</strong> • Status:{' '}
-                          <strong>{msg.placedOrder.status}</strong>
-                        </p>
-                        <p className="mt-0.5 text-emerald-800/80">
-                          Delivering to: {msg.placedOrder.delivery_address}
-                        </p>
+                      )}
+
+                      {msg.pendingCheckout && !msg.placedOrder && (
+                        <OrderConfirmationCard
+                          pendingCheckout={msg.pendingCheckout}
+                          onConfirmAndPlace={handleConfirmAndPlaceOrder}
+                          onCancelCheckout={handleCancelCheckout}
+                          confirming={confirming}
+                        />
+                      )}
+
+                      {msg.placedOrder && (
+                        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
+                          <div className="flex items-center gap-2 font-extrabold text-emerald-800">
+                            <CheckCircle2 className="h-4 w-4" />
+                            Order #{msg.placedOrder.order_id} Confirmed!
+                          </div>
+                          <p className="mt-1">
+                            Total Paid: <strong>{formatINR(msg.placedOrder.total)}</strong> • Status:{' '}
+                            <strong>{msg.placedOrder.status}</strong>
+                          </p>
+                          <p className="mt-0.5 text-emerald-800/80">
+                            Delivering to: {msg.placedOrder.delivery_address}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
+                    {isUser && (
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-myntra-ink text-white">
+                        <User className="h-4 w-4" />
                       </div>
                     )}
                   </div>
+                );
+              })}
 
-                  {isUser && (
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-myntra-ink text-white">
-                      <User className="h-4 w-4" />
-                    </div>
-                  )}
+              {sending && (
+                <div className="flex items-center gap-3">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-full bg-myntra-blush text-myntra-pink">
+                    <Bot className="h-4 w-4" />
+                  </div>
+                  <div className="inline-flex items-center gap-2 rounded-2xl border border-myntra-border bg-myntra-surface px-4 py-2.5 text-xs font-semibold text-myntra-muted">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-myntra-pink" />
+                    Checking live catalog &amp; stock...
+                  </div>
                 </div>
-              );
-            })}
-
-            {sending && (
-              <div className="flex items-center gap-3">
-                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-myntra-blush text-myntra-pink">
-                  <Bot className="h-4 w-4" />
-                </div>
-                <div className="inline-flex items-center gap-2 rounded-2xl border border-myntra-border bg-myntra-surface px-4 py-2.5 text-xs font-semibold text-myntra-muted">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-myntra-pink" />
-                  Checking live catalog &amp; stock...
-                </div>
-              </div>
-            )}
-            <div ref={chatBottomRef} />
-          </div>
-
-          {/* Message Input Bar */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleSendMessage();
-            }}
-            className="border-t border-myntra-border bg-white p-3 sm:p-4"
-          >
-            <div className="flex items-center gap-2 rounded-xl border border-myntra-border bg-myntra-surface/60 px-3 py-2 focus-within:border-myntra-pink focus-within:bg-white">
-              <input
-                type="text"
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                disabled={sending}
-                placeholder='Ask e.g. "I need a black formal shirt, size 40, under 1500 rupees"'
-                className="flex-1 bg-transparent text-sm text-myntra-ink placeholder:text-myntra-muted focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={sending || !input.trim()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-myntra-pink px-4 py-2 text-xs font-extrabold text-white transition hover:bg-myntra-pinkDark disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Send className="h-3.5 w-3.5" />
-                Send
-              </button>
+              )}
+              <div ref={chatBottomRef} />
             </div>
-          </form>
-        </section>
 
-        {/* Right Sidebar: Shopping Bag / Orders */}
-        <aside className="flex h-[calc(100vh-110px)] flex-col overflow-hidden rounded-2xl border border-myntra-border bg-white shadow-sm lg:col-span-4">
-          {activeTab === 'bag' ? (
-            <CartSidebar
-              cart={cart}
-              pendingCheckout={pendingCheckout}
-              onUpdateQuantity={handleUpdateCartQuantity}
-              onRemoveItem={handleRemoveCartItem}
-              onClearCart={handleClearCart}
-              onInitiateCheckout={handleInitiateCheckout}
-              onConfirmAndPlace={handleConfirmAndPlaceOrder}
-              onCancelCheckout={handleCancelCheckout}
-              checkingOut={checkingOut}
-              confirming={confirming}
-              updatingCartItemId={updatingCartItemId}
-            />
-          ) : (
-            <OrdersPanel
-              orders={orders}
-              onRefresh={refreshOrders}
-              loading={loadingOrders}
-              onError={setError}
-            />
-          )}
-        </aside>
-      </main>
+            {/* Chat Input */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSendMessage();
+              }}
+              className="border-t border-myntra-border bg-white p-3 sm:p-4"
+            >
+              <div className="flex items-center gap-2 rounded-xl border border-myntra-border bg-myntra-surface/60 px-3 py-2 focus-within:border-myntra-pink focus-within:bg-white">
+                <input
+                  type="text"
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  disabled={sending}
+                  placeholder='Ask e.g. "I need a black formal shirt, size 40, under 1500 rupees"'
+                  className="flex-1 bg-transparent text-sm text-myntra-ink placeholder:text-myntra-muted focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={sending || !input.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-myntra-pink px-4 py-2 text-xs font-extrabold text-white transition hover:bg-myntra-pinkDark disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  Send
+                </button>
+              </div>
+            </form>
+          </section>
+
+          {/* Right Sidebar: Shopping Bag / Orders */}
+          <aside className="flex h-[calc(100vh-110px)] flex-col overflow-hidden rounded-2xl border border-myntra-border bg-white shadow-sm lg:col-span-4">
+            {activeTab === 'bag' ? (
+              <CartSidebar
+                cart={cart}
+                pendingCheckout={pendingCheckout}
+                onUpdateQuantity={handleUpdateCartQuantity}
+                onRemoveItem={handleRemoveCartItem}
+                onClearCart={handleClearCart}
+                onInitiateCheckout={handleInitiateCheckout}
+                onConfirmAndPlace={handleConfirmAndPlaceOrder}
+                onCancelCheckout={handleCancelCheckout}
+                checkingOut={checkingOut}
+                confirming={confirming}
+                updatingCartItemId={updatingCartItemId}
+              />
+            ) : (
+              <OrdersPanel
+                orders={orders}
+                onRefresh={refreshOrders}
+                loading={loadingOrders}
+                onError={setError}
+              />
+            )}
+          </aside>
+        </main>
       )}
 
-      {/* Product Detail Modal */}
       <ProductDetailModal
         product={detailProduct}
         onClose={() => setDetailProduct(null)}

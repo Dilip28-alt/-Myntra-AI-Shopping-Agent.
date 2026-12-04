@@ -33,19 +33,16 @@ from backend.app.models import (
     SupportTicket,
 )
 from backend.app.services.admin_service import log_chat_turn
+from tests.auth_helpers import issue_bearer_headers_for_customer, temporary_admin_headers
 
 client = TestClient(app)
 
 
-def _admin_headers() -> dict[str, str]:
-    return {"X-Admin-Key": get_settings().admin_api_key}
-
-
 def test_admin_endpoints_reject_missing_or_invalid_key() -> None:
-    """Unauthenticated requests to /api/admin/* must fail with HTTP 403."""
-    assert client.get("/api/admin/analytics").status_code == 403
-    assert client.get("/api/admin/orders", headers={"X-Admin-Key": "wrong-key"}).status_code == 403
-    assert client.get("/api/admin/support-tickets", headers={"X-Admin-Key": ""}).status_code == 403
+    """Unauthenticated and CUSTOMER requests to /api/admin/* must fail with 401/403."""
+    assert client.get("/api/admin/analytics").status_code == 401
+    assert client.get("/api/admin/orders", headers={"Authorization": "Bearer invalid-token"}).status_code == 401
+    assert client.get("/api/admin/support-tickets", headers=issue_bearer_headers_for_customer(1)).status_code == 403
 
 
 def test_admin_order_shipping_and_return_lifecycle_with_emails() -> None:
@@ -79,52 +76,53 @@ def test_admin_order_shipping_and_return_lifecycle_with_emails() -> None:
         order_id = order.order_id
 
     try:
-        # 1. Advance order CONFIRMED -> SHIPPED (triggers SHIPPING_UPDATE email)
-        r_ship = client.patch(
-            f"/api/admin/orders/{order_id}/status",
-            headers=_admin_headers(),
-            json={"status": "SHIPPED"},
-        )
-        assert r_ship.status_code == 200, r_ship.text
-        assert r_ship.json()["status"] == "SHIPPED"
-
-        # 2. Advance order SHIPPED -> DELIVERED (sets delivered_at & triggers DELIVERY_UPDATE email)
-        r_deliv = client.patch(
-            f"/api/admin/orders/{order_id}/status",
-            headers=_admin_headers(),
-            json={"status": "DELIVERED"},
-        )
-        assert r_deliv.status_code == 200
-        assert r_deliv.json()["delivered_at"] is not None
-
-        # Verify both automated emails were logged
-        with create_session() as db:
-            events = set(
-                db.scalars(
-                    select(EmailNotification.event_type).where(EmailNotification.order_id == order_id)
-                ).all()
+        with temporary_admin_headers() as admin_headers:
+            # 1. Advance order CONFIRMED -> SHIPPED (triggers SHIPPING_UPDATE email)
+            r_ship = client.patch(
+                f"/api/admin/orders/{order_id}/status",
+                headers=admin_headers,
+                json={"status": "SHIPPED"},
             )
-            assert {"SHIPPING_UPDATE", "DELIVERY_UPDATE"}.issubset(events)
+            assert r_ship.status_code == 200, r_ship.text
+            assert r_ship.json()["status"] == "SHIPPED"
 
-        # 3. Customer creates return, Admin approves -> refunds
-        ret_resp = client.post(
-            f"/api/orders/{order_id}/return",
-            headers={"X-Customer-Id": "1"},
-            json={"reason": "Received slightly tighter fit than expected"},
-        )
-        assert ret_resp.status_code == 200, ret_resp.text
-        return_id = ret_resp.json()["return_id"]
+            # 2. Advance order SHIPPED -> DELIVERED (sets delivered_at & triggers DELIVERY_UPDATE email)
+            r_deliv = client.patch(
+                f"/api/admin/orders/{order_id}/status",
+                headers=admin_headers,
+                json={"status": "DELIVERED"},
+            )
+            assert r_deliv.status_code == 200
+            assert r_deliv.json()["delivered_at"] is not None
 
-        r_ref = client.patch(
-            f"/api/admin/returns/{return_id}/status",
-            headers=_admin_headers(),
-            json={"status": "REFUNDED"},
-        )
-        assert r_ref.status_code == 200
-        assert r_ref.json()["status"] == "REFUNDED"
+            # Verify both automated emails were logged
+            with create_session() as db:
+                events = set(
+                    db.scalars(
+                        select(EmailNotification.event_type).where(EmailNotification.order_id == order_id)
+                    ).all()
+                )
+                assert {"SHIPPING_UPDATE", "DELIVERY_UPDATE"}.issubset(events)
 
-        with create_session() as db:
-            assert db.get(Order, order_id).status == "RETURNED"
+            # 3. Customer creates return, Admin approves -> refunds
+            ret_resp = client.post(
+                f"/api/orders/{order_id}/return",
+                headers=issue_bearer_headers_for_customer(1),
+                json={"reason": "Received slightly tighter fit than expected"},
+            )
+            assert ret_resp.status_code == 200, ret_resp.text
+            return_id = ret_resp.json()["return_id"]
+
+            r_ref = client.patch(
+                f"/api/admin/returns/{return_id}/status",
+                headers=admin_headers,
+                json={"status": "REFUNDED"},
+            )
+            assert r_ref.status_code == 200
+            assert r_ref.json()["status"] == "REFUNDED"
+
+            with create_session() as db:
+                assert db.get(Order, order_id).status == "RETURNED"
     finally:
         with create_session() as db:
             db.execute(delete(EmailNotification).where(EmailNotification.order_id == order_id))
@@ -151,10 +149,11 @@ def test_chat_monitoring_analytics_and_human_support_handoff() -> None:
                 escalated_to_human=True,
             )
 
+        cust_headers = issue_bearer_headers_for_customer(1)
         # 1. Customer #1 creates a human support handoff ticket
         t_resp = client.post(
             "/api/support/handoff",
-            headers={"X-Customer-Id": "1"},
+            headers=cust_headers,
             json={
                 "issue_summary": "Package arrived with a torn sleeve, need urgent replacement.",
                 "session_id": session_id,
@@ -173,7 +172,7 @@ def test_chat_monitoring_analytics_and_human_support_handoff() -> None:
 
         bad_ticket = client.post(
             "/api/support/handoff",
-            headers={"X-Customer-Id": "1"},
+            headers=cust_headers,
             json={
                 "issue_summary": "Trying to escalate someone else's order.",
                 "order_id": other_order_id,
@@ -182,27 +181,28 @@ def test_chat_monitoring_analytics_and_human_support_handoff() -> None:
         assert bad_ticket.status_code == 403
 
         # 3. Admin views chat monitor, analytics, and resolves the support ticket
-        chats = client.get("/api/admin/chats", headers=_admin_headers())
-        assert chats.status_code == 200
-        assert any(c["session_id"] == session_id and c["escalated_to_human"] for c in chats.json())
+        with temporary_admin_headers() as admin_headers:
+            chats = client.get("/api/admin/chats", headers=admin_headers)
+            assert chats.status_code == 200
+            assert any(c["session_id"] == session_id and c["escalated_to_human"] for c in chats.json())
 
-        analytics = client.get("/api/admin/analytics", headers=_admin_headers())
-        assert analytics.status_code == 200
-        assert analytics.json()["total_orders"] >= 40
-        assert analytics.json()["total_chat_turns"] >= 1
+            analytics = client.get("/api/admin/analytics", headers=admin_headers)
+            assert analytics.status_code == 200
+            assert analytics.json()["total_orders"] >= 40
+            assert analytics.json()["total_chat_turns"] >= 1
 
-        resolved = client.patch(
-            f"/api/admin/support-tickets/{created_ticket_id}",
-            headers=_admin_headers(),
-            json={
-                "status": "RESOLVED",
-                "assigned_agent": "Meera (Senior Support)",
-                "resolution_notes": "Issued instant replacement shipment.",
-            },
-        )
-        assert resolved.status_code == 200
-        assert resolved.json()["status"] == "RESOLVED"
-        assert resolved.json()["assigned_agent"] == "Meera (Senior Support)"
+            resolved = client.patch(
+                f"/api/admin/support-tickets/{created_ticket_id}",
+                headers=admin_headers,
+                json={
+                    "status": "RESOLVED",
+                    "assigned_agent": "Meera (Senior Support)",
+                    "resolution_notes": "Issued instant replacement shipment.",
+                },
+            )
+            assert resolved.status_code == 200
+            assert resolved.json()["status"] == "RESOLVED"
+            assert resolved.json()["assigned_agent"] == "Meera (Senior Support)"
     finally:
         with create_session() as db:
             db.execute(delete(ChatLog).where(ChatLog.session_id == session_id))

@@ -25,6 +25,7 @@ from backend.app.models import Order, Product, ProductVariant
 from backend.app.services.agent_service import is_explicit_order_confirmation
 from backend.app.tools.shopping_tools import ToolContext, execute_tool
 from mcp_server.server import MyntraMCPServer
+from tests.auth_helpers import issue_bearer_headers_for_customer
 
 client = TestClient(app)
 
@@ -207,7 +208,7 @@ def run_eval_scenario(scenario_id: int) -> tuple[bool, str]:
             return ok, "SQL injection payload safely parameterized; catalog table intact"
 
         if scenario_id == 27:
-            resp = client.get("/api/me")
+            resp = client.get("/api/me", headers=issue_bearer_headers_for_customer(1))
             ok = (
                 resp.status_code == 200
                 and resp.headers.get("X-Content-Type-Options") == "nosniff"
@@ -217,10 +218,10 @@ def run_eval_scenario(scenario_id: int) -> tuple[bool, str]:
             return ok, "HTTP security headers (nosniff, DENY, no-store) verified on /api/me"
 
         if scenario_id == 28:
-            r_no_key = client.get("/api/admin/orders")
-            r_bad_key = client.get("/api/admin/analytics", headers={"X-Admin-Key": "invalid-secret"})
-            ok = r_no_key.status_code == 403 and r_bad_key.status_code == 403
-            return ok, "Admin RBAC blocked missing and invalid X-Admin-Key with HTTP 403"
+            r_no_auth = client.get("/api/admin/orders")
+            r_cust = client.get("/api/admin/analytics", headers=issue_bearer_headers_for_customer(1))
+            ok = r_no_auth.status_code == 401 and r_cust.status_code == 403
+            return ok, "Admin RBAC blocked unauthenticated (401) and CUSTOMER JWT (403)"
 
         if scenario_id == 29:
             mcp = MyntraMCPServer(customer_id=22)

@@ -33,6 +33,7 @@ from backend.app.models import (
     ProductVariant,
     ReturnRequest,
 )
+from tests.auth_helpers import issue_bearer_headers_for_customer
 
 client = TestClient(app)
 
@@ -76,7 +77,7 @@ def test_cart_update_quantity_live_stock_validation_and_clear() -> None:
     """Test cart quantity updates, stock drop detection, and cart clearing."""
     product_id, variant_id = _create_temp_product(stock=4, price=Decimal("1000.00"))
     customer_id = 18
-    headers = {"X-Customer-Id": str(customer_id)}
+    headers = issue_bearer_headers_for_customer(customer_id)
 
     try:
         # 1. Add 1 unit to bag
@@ -140,7 +141,7 @@ def test_checkout_cancel_and_order_cancel_restores_stock() -> None:
     """
     product_id, variant_id = _create_temp_product(stock=4, price=Decimal("1200.00"))
     customer_id = 19
-    headers = {"X-Customer-Id": str(customer_id)}
+    headers = issue_bearer_headers_for_customer(customer_id)
 
     try:
         # Add 2 units
@@ -179,7 +180,7 @@ def test_checkout_cancel_and_order_cancel_restores_stock() -> None:
             assert db.get(ProductVariant, variant_id).stock == 2
 
         # Another customer attempting to cancel -> 403 ACCESS_DENIED
-        other_cancel = client.post(f"/api/orders/{order_id}/cancel", headers={"X-Customer-Id": "1"})
+        other_cancel = client.post(f"/api/orders/{order_id}/cancel", headers=issue_bearer_headers_for_customer(1))
         assert other_cancel.status_code == 403
 
         # Owner cancels CONFIRMED order -> succeeds and restores stock 2 -> 4
@@ -238,7 +239,7 @@ def test_order_tracking_timeline_and_return_eligibility_endpoints() -> None:
         shipped_id = make_order(1, "SHIPPED", None)
         other_cust_id = make_order(2, "DELIVERED", 2)
 
-    headers = {"X-Customer-Id": "1"}
+    headers = issue_bearer_headers_for_customer(1)
     try:
         # 1. Recent delivered order (4 days ago) -> eligible (11 days remaining), cannot cancel
         t_recent = client.get(f"/api/orders/{recent_delivered_id}/track", headers=headers)

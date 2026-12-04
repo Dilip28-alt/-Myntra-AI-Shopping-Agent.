@@ -40,6 +40,7 @@ from backend.app.models import (
 )
 from backend.app.services.email_service import send_shipping_update_email
 from mcp_server.server import MyntraMCPServer
+from tests.auth_helpers import issue_bearer_headers_for_customer
 
 client = TestClient(app)
 
@@ -47,7 +48,7 @@ client = TestClient(app)
 def test_automated_order_confirmation_and_shipping_emails() -> None:
     """Placing an order automatically logs an ORDER_CONFIRMATION email; shipping logs SHIPPING_UPDATE."""
     customer_id = 20
-    headers = {"X-Customer-Id": str(customer_id)}
+    headers = issue_bearer_headers_for_customer(customer_id)
 
     with create_session() as db:
         product = Product(

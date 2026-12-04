@@ -7,9 +7,10 @@ Each customer has a unique email address, a single persistent shopping cart
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Index, Integer, String, Text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Index, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.app.database import Base
@@ -18,9 +19,11 @@ if TYPE_CHECKING:
     from backend.app.models.cart import Cart
     from backend.app.models.order import Order
 
+VALID_USER_ROLES = ("CUSTOMER", "ADMIN")
+
 
 class Customer(Base):
-    """Registered Myntra shopper profile."""
+    """Registered Myntra user account (`CUSTOMER` or `ADMIN`)."""
 
     __tablename__ = "customers"
 
@@ -28,8 +31,16 @@ class Customer(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     email: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     phone: Mapped[str] = mapped_column(String(20), nullable=False)
-    city: Mapped[str] = mapped_column(String(100), nullable=False)
-    delivery_address: Mapped[str] = mapped_column(Text, nullable=False)
+    city: Mapped[str] = mapped_column(String(100), nullable=False, default="Bengaluru")
+    delivery_address: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    role: Mapped[str] = mapped_column(String(20), nullable=False, default="CUSTOMER", server_default="CUSTOMER")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
 
     # Relationships
     cart: Mapped[Cart | None] = relationship(
@@ -42,7 +53,14 @@ class Customer(Base):
         order_by="Order.created_at.desc()",
     )
 
-    __table_args__ = (Index("idx_customers_city", "city"),)
+    __table_args__ = (
+        CheckConstraint("role IN ('CUSTOMER', 'ADMIN')", name="ck_customers_valid_role"),
+        Index("idx_customers_city", "city"),
+        Index("idx_customers_role", "role"),
+    )
 
     def __repr__(self) -> str:
-        return f"Customer(customer_id={self.customer_id}, name={self.name!r}, email={self.email!r})"
+        return (
+            f"Customer(customer_id={self.customer_id}, name={self.name!r}, "
+            f"email={self.email!r}, role={self.role!r})"
+        )

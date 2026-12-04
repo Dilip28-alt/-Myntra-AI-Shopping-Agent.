@@ -55,8 +55,17 @@ class Settings:
     smtp_user: str = ""
     smtp_password: str = ""
     smtp_from_email: str = "noreply@myntra-ai-demo.local"
-    # Day 6 Admin access token (dev default clearly documented)
+    # Day 6 Admin access token (optional legacy fallback disabled once JWT ADMIN auth is active)
     admin_api_key: str = "dev-admin-key"
+    # Phase 2 JWT Authentication settings
+    jwt_secret_key: str = "change-me-in-production-use-random-48-byte-secret"
+    jwt_expire_minutes: int = 1440
+    # Phase 3/4 Outbound & Inbound Email settings
+    resend_api_key: str = ""
+    email_from: str = "Myntra AI Shopping <noreply@myntra-ai-demo.local>"
+    email_reply_to_domain: str = ""
+    app_base_url: str = "http://localhost:5173"
+    inbound_email_webhook_secret: str = ""
 
 
 def get_settings() -> Settings:
@@ -68,12 +77,19 @@ def get_settings() -> Settings:
             "configure your PostgreSQL connection string."
         )
 
+    app_env = os.getenv("APP_ENV", "development").strip()
+    jwt_secret = os.getenv("JWT_SECRET_KEY", "").strip()
+    if not jwt_secret:
+        if app_env.lower() == "production":
+            raise RuntimeError("JWT_SECRET_KEY must be set in production.")
+        jwt_secret = "dev-only-jwt-secret-set-JWT_SECRET_KEY-in-env"
+
     return Settings(
         database_url=normalize_database_url(raw_db_url),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         # Verified live Google Gemini model supporting function calling (see README.md)
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip(),
-        app_env=os.getenv("APP_ENV", "development").strip(),
+        app_env=app_env,
         log_level=os.getenv("LOG_LEVEL", "INFO").strip(),
         email_mode=os.getenv("EMAIL_MODE", "log").strip().lower(),
         smtp_host=os.getenv("SMTP_HOST", "").strip(),
@@ -82,4 +98,14 @@ def get_settings() -> Settings:
         smtp_password=os.getenv("SMTP_PASSWORD", "").strip(),
         smtp_from_email=os.getenv("SMTP_FROM_EMAIL", "noreply@myntra-ai-demo.local").strip(),
         admin_api_key=os.getenv("ADMIN_API_KEY", "dev-admin-key").strip(),
+        jwt_secret_key=jwt_secret,
+        jwt_expire_minutes=int(os.getenv("JWT_EXPIRE_MINUTES", "1440")),
+        resend_api_key=os.getenv("RESEND_API_KEY", "").strip(),
+        email_from=os.getenv(
+            "EMAIL_FROM",
+            os.getenv("SMTP_FROM_EMAIL", "Myntra AI Shopping <noreply@myntra-ai-demo.local>"),
+        ).strip(),
+        email_reply_to_domain=os.getenv("EMAIL_REPLY_TO_DOMAIN", "").strip(),
+        app_base_url=os.getenv("APP_BASE_URL", "http://localhost:5173").strip(),
+        inbound_email_webhook_secret=os.getenv("INBOUND_EMAIL_WEBHOOK_SECRET", "").strip(),
     )

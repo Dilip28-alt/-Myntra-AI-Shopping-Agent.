@@ -5,8 +5,9 @@ Importing `backend.app.models` ensures every table definition is registered
 with `Base.metadata` before calling `Base.metadata.create_all(...)`.
 """
 
+from backend.app.models.auth import AdminInvitationCode, AuthSession
 from backend.app.models.cart import Cart, CartItem
-from backend.app.models.customer import Customer
+from backend.app.models.customer import VALID_USER_ROLES, Customer
 from backend.app.models.notification import (
     VALID_DELIVERY_STATUSES,
     VALID_EMAIL_EVENTS,
@@ -41,6 +42,9 @@ __all__ = [
     "EmailNotification",
     "ChatLog",
     "SupportTicket",
+    "AdminInvitationCode",
+    "AuthSession",
+    "VALID_USER_ROLES",
     "VALID_CATEGORIES",
     "VALID_ORDER_STATUSES",
     "VALID_RETURN_STATUSES",

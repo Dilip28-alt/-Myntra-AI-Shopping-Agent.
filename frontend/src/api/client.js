@@ -1,24 +1,57 @@
 /**
- * API client connecting the React frontend to the FastAPI backend.
+ * Authenticated API client connecting React to the FastAPI backend.
  *
- * Uses Vite's `/api` proxy during local dev (configured in `vite.config.js`),
- * or an explicit `VITE_API_BASE_URL` if set.
+ * Phase 2 Security Upgrade:
+ * - Attaches `Authorization: Bearer <jwt>` automatically on every request.
+ * - Never sends hardcoded `X-Customer-Id` or `X-Admin-Key` secrets from frontend code.
  */
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+const TOKEN_STORAGE_KEY = 'myntra_ai_auth_token';
+
+export function getAuthToken() {
+  try {
+    return window.localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setAuthToken(token) {
+  try {
+    if (token) {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors in private browsing contexts
+  }
+}
+
+export function clearAuthToken() {
+  setAuthToken('');
+}
 
 async function request(path, options = {}) {
+  const token = getAuthToken();
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(options.headers || {}),
+  };
+
   const response = await fetch(`${API_BASE}${path}`, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options.headers || {}),
-    },
     ...options,
+    headers,
   });
 
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const message = data.detail || data.error || `Request failed (${response.status})`;
+    let message = data.detail || data.error || `Request failed (${response.status})`;
+    if (Array.isArray(data.detail) && data.detail.length > 0) {
+      message = data.detail.map((d) => d.msg || String(d)).join(' ');
+    }
     const err = new Error(message);
     err.status = response.status;
     err.errorCode = data.error_code;
@@ -36,6 +69,32 @@ export function formatINR(amount) {
 }
 
 export const api = {
+  // Phase 2: 4-Option Authentication & Secure Logout
+  auth: {
+    registerCustomer: (payload) =>
+      request('/api/auth/customer/register', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    loginCustomer: (email, password) =>
+      request('/api/auth/customer/login', {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      }),
+    registerAdmin: (payload) =>
+      request('/api/auth/admin/register', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    loginAdmin: (email, password) =>
+      request('/api/auth/admin/login', {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      }),
+    logout: () => request('/api/auth/logout', { method: 'POST' }),
+    me: () => request('/api/auth/me'),
+  },
+
   getMe: () => request('/api/me'),
   getCart: () => request('/api/cart'),
   addToCart: (productId, size, quantity = 1) =>
@@ -93,39 +152,38 @@ export const api = {
         priority,
       }),
     }),
-  // Day 6 Admin Dashboard APIs (require X-Admin-Key)
+
+  // Admin Dashboard APIs (authenticated strictly via ADMIN Bearer JWT)
   admin: {
-    getAnalytics: (adminKey) =>
-      request('/api/admin/analytics', { headers: { 'X-Admin-Key': adminKey } }),
-    getOrders: (adminKey, status = '') =>
-      request(`/api/admin/orders${status ? `?status=${encodeURIComponent(status)}` : ''}`, {
-        headers: { 'X-Admin-Key': adminKey },
-      }),
-    updateOrderStatus: (adminKey, orderId, status) =>
+    getAnalytics: () => request('/api/admin/analytics'),
+    getOrders: (status = '') =>
+      request(`/api/admin/orders${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+    updateOrderStatus: (orderId, status) =>
       request(`/api/admin/orders/${orderId}/status`, {
         method: 'PATCH',
-        headers: { 'X-Admin-Key': adminKey },
         body: JSON.stringify({ status }),
       }),
-    getReturns: (adminKey) =>
-      request('/api/admin/returns', { headers: { 'X-Admin-Key': adminKey } }),
-    updateReturnStatus: (adminKey, returnId, status) =>
+    getReturns: () => request('/api/admin/returns'),
+    updateReturnStatus: (returnId, status) =>
       request(`/api/admin/returns/${returnId}/status`, {
         method: 'PATCH',
-        headers: { 'X-Admin-Key': adminKey },
         body: JSON.stringify({ status }),
       }),
-    getChats: (adminKey) =>
-      request('/api/admin/chats', { headers: { 'X-Admin-Key': adminKey } }),
-    getSupportTickets: (adminKey) =>
-      request('/api/admin/support-tickets', { headers: { 'X-Admin-Key': adminKey } }),
-    updateSupportTicket: (adminKey, ticketId, payload) =>
+    getChats: () => request('/api/admin/chats'),
+    getSupportTickets: () => request('/api/admin/support-tickets'),
+    updateSupportTicket: (ticketId, payload) =>
       request(`/api/admin/support-tickets/${ticketId}`, {
         method: 'PATCH',
-        headers: { 'X-Admin-Key': adminKey },
         body: JSON.stringify(payload),
       }),
-    getNotifications: (adminKey) =>
-      request('/api/admin/notifications', { headers: { 'X-Admin-Key': adminKey } }),
+    getNotifications: () => request('/api/admin/notifications'),
+    getInvitations: () => request('/api/admin/invitations'),
+    createInvitation: (payload) =>
+      request('/api/admin/invitations', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    revokeInvitation: (inviteId) =>
+      request(`/api/admin/invitations/${inviteId}/revoke`, { method: 'POST' }),
   },
 };
