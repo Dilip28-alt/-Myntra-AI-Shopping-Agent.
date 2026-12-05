@@ -27,9 +27,12 @@ from backend.app.utils.exceptions import AuthenticationError
 
 JWT_ALGORITHM = "HS256"
 
-# PII masking patterns (used in Phase 6 chat/tool logs as well)
+# PII masking patterns (Requirement F.3: hide emails & phone numbers in chat/tool logs)
 _EMAIL_MASK_RE = re.compile(r"\b([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
-_PHONE_MASK_RE = re.compile(r"(?<!\d)(\+?\d{1,3}[-\s]?)?\d{6}(\d{4})(?!\d)")
+# Matches 10-digit Indian/international phone numbers with optional country code, spaces, dashes, or parens
+_PHONE_MASK_RE = re.compile(
+    r"(?<!\d)(\+?\d{1,3}[-\s]?)?(?:\(\d{3}\)[-\s]?\d{3}[-\s]?|\d{3}[-\s]?\d{3}[-\s]?|\d{5}[-\s]?\d{1})(\d{4})(?!\d)"
+)
 
 
 def hash_password(plain_password: str) -> str:

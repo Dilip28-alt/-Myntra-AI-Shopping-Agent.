@@ -303,12 +303,12 @@ def log_chat_turn(
     tool_calls_made: list[str],
     escalated_to_human: bool = False,
 ) -> None:
-    """Persist an AI chat turn in PostgreSQL for Admin Chat Monitoring & Analytics."""
+    """Persist a PII-masked AI chat turn in PostgreSQL for Admin Chat Monitoring & Analytics."""
     entry = ChatLog(
         customer_id=customer_id,
         session_id=session_id,
-        user_message=user_message,
-        ai_reply=ai_reply,
+        user_message=mask_pii(user_message),
+        ai_reply=mask_pii(ai_reply),
         tools_called=",".join(tool_calls_made),
         escalated_to_human=escalated_to_human,
     )
@@ -615,8 +615,8 @@ def list_admin_chat_logs(db: Session, *, limit: int = 50) -> list[ChatLogOut]:
             customer_id=log.customer_id,
             customer_name=name,
             session_id=log.session_id,
-            user_message=log.user_message,
-            ai_reply=log.ai_reply,
+            user_message=mask_pii(log.user_message),
+            ai_reply=mask_pii(log.ai_reply),
             tools_called=[t for t in log.tools_called.split(",") if t],
             escalated_to_human=log.escalated_to_human,
             created_at=log.created_at,
