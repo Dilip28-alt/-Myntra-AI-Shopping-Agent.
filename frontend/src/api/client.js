@@ -177,6 +177,8 @@ export const api = {
         body: JSON.stringify(payload),
       }),
     getNotifications: () => request('/api/admin/notifications'),
+    retryNotification: (notificationId) =>
+      request(`/api/admin/notifications/${notificationId}/retry`, { method: 'POST' }),
     getInvitations: () => request('/api/admin/invitations'),
     createInvitation: (payload) =>
       request('/api/admin/invitations', {

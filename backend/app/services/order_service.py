@@ -29,9 +29,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+
+logger = logging.getLogger(__name__)
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -408,19 +411,27 @@ def place_order_service(db: Session, customer_id: int) -> OrderOut:
         pending.status = "COMPLETED"
 
         db.commit()
-
-        created_order = get_order_by_id(db, order.order_id)
-        assert created_order is not None
-
-        # Day 5: Automatically log/send order confirmation email
-        from backend.app.services.email_service import send_order_confirmation_email
-
-        send_order_confirmation_email(db, created_order, customer)
-        return _serialize_order(created_order)
-
     except Exception:
         db.rollback()
         raise
+
+    created_order = get_order_by_id(db, order.order_id)
+    assert created_order is not None
+
+    # Phase 3: Send order confirmation strictly AFTER commit with failure isolation.
+    # An email provider outage must NEVER fail or roll back an already-placed order!
+    try:
+        from backend.app.services.email_service import send_order_confirmation_email
+
+        send_order_confirmation_email(db, created_order, customer)
+    except Exception:
+        logger.exception(
+            "Order #%s committed successfully, but sending confirmation email failed.",
+            created_order.order_id,
+        )
+        db.rollback()
+
+    return _serialize_order(created_order)
 
 
 def track_order_service(db: Session, *, customer_id: int, order_id: int) -> OrderOut:
@@ -524,12 +535,19 @@ def start_return_service(
 
     db.refresh(ret)
 
-    # Day 5: Automatically log/send return confirmation email
+    # Phase 3: Send return confirmation email strictly AFTER commit with failure isolation
     customer = get_customer_by_id(db, customer_id)
     if customer is not None:
-        from backend.app.services.email_service import send_return_confirmation_email
+        try:
+            from backend.app.services.email_service import send_return_confirmation_email
 
-        send_return_confirmation_email(db, order=order, customer=customer, ret=ret)
+            send_return_confirmation_email(db, order=order, customer=customer, ret=ret)
+        except Exception:
+            logger.exception(
+                "Return #%s committed successfully, but sending confirmation email failed.",
+                ret.return_id,
+            )
+            db.rollback()
 
     return ReturnOut(
         return_id=ret.return_id,

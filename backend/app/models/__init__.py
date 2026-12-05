@@ -11,6 +11,7 @@ from backend.app.models.customer import VALID_USER_ROLES, Customer
 from backend.app.models.notification import (
     VALID_DELIVERY_STATUSES,
     VALID_EMAIL_EVENTS,
+    VALID_EMAIL_PROVIDERS,
     EmailNotification,
 )
 from backend.app.models.order import (
@@ -51,6 +52,7 @@ __all__ = [
     "VALID_CHECKOUT_STATUSES",
     "VALID_EMAIL_EVENTS",
     "VALID_DELIVERY_STATUSES",
+    "VALID_EMAIL_PROVIDERS",
     "VALID_TICKET_PRIORITIES",
     "VALID_TICKET_STATUSES",
 ]

@@ -1,22 +1,19 @@
 """
-Day 5 Email Automation & Email-Based Return Processing Service.
+Phase 3 Multi-Customer Outbound Email Delivery & Inbound Return Service.
 
-Supports two clean delivery modes configured via `.env`:
-- `EMAIL_MODE=log` (default): Persists every email to PostgreSQL `email_notifications`
-  with `delivery_status='LOGGED'` so local demos & automated tests work with zero SMTP setup.
-- `EMAIL_MODE=smtp`: Sends real TLS emails using Python's built-in `smtplib` when
-  `SMTP_HOST`, `SMTP_USER`, and `SMTP_PASSWORD` are set, and records `SENT` / `FAILED`
-  in PostgreSQL `email_notifications`.
-
-Automated workflows implemented:
-1. Order Confirmation email (triggered automatically on `place_order_service`).
-2. Shipping & Delivery Update emails (`send_shipping_update_email`).
-3. Return Confirmation / Rejection emails (`send_return_confirmation_email`).
-4. Inbound Email-Based Return Processing (`process_inbound_return_email`):
-   - Authenticates sender strictly by matching `customers.email`.
-   - Extracts `order_id` from subject/body (`Order #123`).
-   - Enforces ALL backend return rules (ownership, delivered, <=15 days, no duplicate).
-   - Creates `ReturnRequest` in PostgreSQL & sends an automated reply email.
+Key Guarantees:
+1. NEVER hardcodes any customer email address — every email is sent strictly to the
+   registered `customer.email` fetched from PostgreSQL for that customer/order.
+2. Supports three clean providers via `EMAIL_MODE` in `.env`:
+   - `EMAIL_MODE=resend`: Real HTML + text delivery via Resend REST API (`httpx`).
+   - `EMAIL_MODE=smtp`: Real TLS multipart HTML + text delivery via SMTP (e.g. Gmail SMTP).
+   - `EMAIL_MODE=log` (default): Offline audit logging with `is_simulated=True` and
+     `delivery_status='LOGGED'` — NEVER falsely claims real delivery (`SENT`).
+3. Duplicate Prevention (`idempotency_key`): Prevents sending duplicate order confirmation,
+   shipping update, or delivery update emails for the same order.
+4. Safe Retry (`retry_email_notification_service`): Allows authenticated admins to retry
+   `FAILED` (or `LOGGED`) notifications without creating duplicate rows or re-sending
+   already-`SENT` emails.
 """
 
 from __future__ import annotations
@@ -24,20 +21,33 @@ from __future__ import annotations
 import logging
 import re
 import smtplib
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from email.message import EmailMessage
+from email.utils import make_msgid
 from typing import Any
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app.config import get_settings
 from backend.app.models import Customer, EmailNotification, Order, ReturnRequest
+from backend.app.utils.email_templates import (
+    render_order_confirmation_email,
+    render_return_confirmation_email,
+    render_return_reason_prompt_email,
+    render_return_rejected_email,
+    render_shipping_or_delivery_email,
+)
 from backend.app.utils.exceptions import NotFoundError, ShoppingAppError, ValidationError
 
 logger = logging.getLogger(__name__)
 
 ORDER_ID_PATTERN = re.compile(r"order\s*(?:id|no\.?|number|#)?\s*[:#-]?\s*(\d+)", re.IGNORECASE)
+RESEND_API_ENDPOINT = "https://api.resend.com/emails"
 
 
 class EmailNotificationOut(BaseModel):
@@ -50,7 +60,17 @@ class EmailNotificationOut(BaseModel):
     recipient_email: str
     subject: str
     body: str
+    html_body: str | None = None
     delivery_status: str
+    provider: str = "log"
+    provider_message_id: str | None = None
+    reply_to_address: str | None = None
+    correlation_tag: str | None = None
+    is_simulated: bool = True
+    error_message: str | None = None
+    retry_count: int = 0
+    idempotency_key: str | None = None
+    sent_at: Any = None
     created_at: Any
 
 
@@ -69,28 +89,190 @@ class InboundReturnEmailResult(BaseModel):
     reply_notification: EmailNotificationOut | None = None
 
 
-def _deliver_email_via_smtp(*, recipient: str, subject: str, body: str) -> str:
-    """Attempt real SMTP TLS delivery if EMAIL_MODE=smtp and SMTP_HOST is configured."""
-    settings = get_settings()
-    if settings.email_mode != "smtp" or not settings.smtp_host:
-        return "LOGGED"
+@dataclass(frozen=True)
+class DeliveryAttemptResult:
+    provider: str
+    delivery_status: str
+    is_simulated: bool
+    provider_message_id: str | None = None
+    error_message: str | None = None
+    sent_at: datetime | None = None
 
-    msg = EmailMessage()
-    msg["From"] = settings.smtp_from_email
-    msg["To"] = recipient
-    msg["Subject"] = subject
-    msg.set_content(body)
+
+def _deliver_via_resend(
+    *,
+    recipient: str,
+    subject: str,
+    text_body: str,
+    html_body: str | None,
+    reply_to: str | None,
+    correlation_tag: str | None,
+) -> DeliveryAttemptResult:
+    """Send a real email through the Resend HTTPS API."""
+    settings = get_settings()
+    if not settings.resend_api_key:
+        return DeliveryAttemptResult(
+            provider="resend",
+            delivery_status="FAILED",
+            is_simulated=False,
+            error_message="RESEND_API_KEY is not configured in .env.",
+        )
+
+    payload: dict[str, Any] = {
+        "from": settings.email_from or settings.smtp_from_email,
+        "to": [recipient],
+        "subject": subject,
+        "text": text_body,
+    }
+    if html_body:
+        payload["html"] = html_body
+    if reply_to:
+        payload["reply_to"] = reply_to
+    if correlation_tag:
+        payload["headers"] = {"X-Myntra-Order-Ref": correlation_tag}
 
     try:
-        with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as server:
+        response = httpx.post(
+            RESEND_API_ENDPOINT,
+            headers={
+                "Authorization": f"Bearer {settings.resend_api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=15.0,
+        )
+        if 200 <= response.status_code < 300:
+            data = response.json() if response.content else {}
+            return DeliveryAttemptResult(
+                provider="resend",
+                delivery_status="SENT",
+                is_simulated=False,
+                provider_message_id=str(data.get("id") or ""),
+                sent_at=datetime.now(timezone.utc),
+            )
+        err_detail = response.text[:500]
+        logger.warning("Resend delivery failed (%s) for %s: %s", response.status_code, recipient, err_detail)
+        return DeliveryAttemptResult(
+            provider="resend",
+            delivery_status="FAILED",
+            is_simulated=False,
+            error_message=f"Resend HTTP {response.status_code}: {err_detail}",
+        )
+    except Exception as exc:
+        logger.warning("Resend network error for %s: %s", recipient, exc)
+        return DeliveryAttemptResult(
+            provider="resend",
+            delivery_status="FAILED",
+            is_simulated=False,
+            error_message=f"Resend exception: {exc}",
+        )
+
+
+def _deliver_via_smtp(
+    *,
+    recipient: str,
+    subject: str,
+    text_body: str,
+    html_body: str | None,
+    reply_to: str | None,
+    correlation_tag: str | None,
+) -> DeliveryAttemptResult:
+    """Send a real TLS multipart HTML + plain-text email via SMTP (e.g. Gmail SMTP)."""
+    settings = get_settings()
+    if not settings.smtp_host:
+        return DeliveryAttemptResult(
+            provider="smtp",
+            delivery_status="FAILED",
+            is_simulated=False,
+            error_message="SMTP_HOST is not configured in .env.",
+        )
+
+    msg = EmailMessage()
+    sender_header = settings.email_from or settings.smtp_from_email or settings.smtp_user
+    # Gmail SMTP rejects From headers whose domain doesn't match the authenticated account
+    if settings.smtp_user and "local" in sender_header.lower():
+        sender_header = f"Myntra AI Shopping <{settings.smtp_user}>"
+
+    msg_id = make_msgid(domain="myntra-ai.local")
+    msg["Message-ID"] = msg_id
+    msg["From"] = sender_header
+    msg["To"] = recipient
+    msg["Subject"] = subject
+    if reply_to:
+        msg["Reply-To"] = reply_to
+    if correlation_tag:
+        msg["X-Myntra-Order-Ref"] = correlation_tag
+
+    msg.set_content(text_body)
+    if html_body:
+        msg.add_alternative(html_body, subtype="html")
+
+    try:
+        with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as server:
+            server.ehlo()
             server.starttls()
+            server.ehlo()
             if settings.smtp_user and settings.smtp_password:
                 server.login(settings.smtp_user, settings.smtp_password)
             server.send_message(msg)
-        return "SENT"
+        return DeliveryAttemptResult(
+            provider="smtp",
+            delivery_status="SENT",
+            is_simulated=False,
+            provider_message_id=msg_id,
+            sent_at=datetime.now(timezone.utc),
+        )
     except Exception as exc:
         logger.warning("SMTP delivery failed for %s: %s", recipient, exc)
-        return "FAILED"
+        return DeliveryAttemptResult(
+            provider="smtp",
+            delivery_status="FAILED",
+            is_simulated=False,
+            error_message=f"SMTP error: {exc}",
+        )
+
+
+def _dispatch_email(
+    *,
+    recipient: str,
+    subject: str,
+    text_body: str,
+    html_body: str | None = None,
+    reply_to: str | None = None,
+    correlation_tag: str | None = None,
+) -> DeliveryAttemptResult:
+    """Dispatch email through the configured provider (`resend`, `smtp`, or `log`)."""
+    settings = get_settings()
+    mode = (settings.email_mode or "log").strip().lower()
+
+    if mode == "resend":
+        return _deliver_via_resend(
+            recipient=recipient,
+            subject=subject,
+            text_body=text_body,
+            html_body=html_body,
+            reply_to=reply_to,
+            correlation_tag=correlation_tag,
+        )
+    if mode == "smtp":
+        return _deliver_via_smtp(
+            recipient=recipient,
+            subject=subject,
+            text_body=text_body,
+            html_body=html_body,
+            reply_to=reply_to,
+            correlation_tag=correlation_tag,
+        )
+
+    # Default offline dev/test mode: clearly flagged as simulated (`is_simulated=True`)
+    return DeliveryAttemptResult(
+        provider="log",
+        delivery_status="LOGGED",
+        is_simulated=True,
+        provider_message_id=None,
+        error_message=None,
+        sent_at=None,
+    )
 
 
 def record_and_send_email(
@@ -101,25 +283,83 @@ def record_and_send_email(
     event_type: str,
     subject: str,
     body: str,
+    html_body: str | None = None,
     order_id: int | None = None,
+    reply_to_address: str | None = None,
+    correlation_tag: str | None = None,
+    idempotency_key: str | None = None,
     commit: bool = True,
 ) -> EmailNotificationOut:
-    """Send (or log) an automated email and store an audit record in PostgreSQL."""
-    delivery_status = _deliver_email_via_smtp(
-        recipient=recipient_email,
-        subject=subject,
-        body=body,
-    )
+    """
+    Create a durable audit record, prevent duplicate sends via `idempotency_key`,
+    attempt real or logged delivery, and persist the exact outcome.
+    """
+    clean_recipient = recipient_email.strip()
+    if not clean_recipient or "@" not in clean_recipient:
+        raise ValidationError(f"Invalid recipient email address: '{recipient_email}'.")
+
+    # Duplicate prevention: if an idempotency_key was already recorded, return it without re-sending!
+    if idempotency_key:
+        existing = db.scalar(
+            select(EmailNotification).where(EmailNotification.idempotency_key == idempotency_key)
+        )
+        if existing is not None:
+            logger.info(
+                "Skipping duplicate email for idempotency_key=%s (notification_id=%s, status=%s)",
+                idempotency_key,
+                existing.notification_id,
+                existing.delivery_status,
+            )
+            return EmailNotificationOut.model_validate(existing)
+
+    settings = get_settings()
+    active_provider = settings.email_mode if settings.email_mode in ("resend", "smtp", "log") else "log"
+
     notif = EmailNotification(
         customer_id=customer_id,
         order_id=order_id,
         event_type=event_type,
-        recipient_email=recipient_email,
+        recipient_email=clean_recipient,
         subject=subject,
         body=body,
-        delivery_status=delivery_status,
+        html_body=html_body,
+        delivery_status="PENDING",
+        provider=active_provider,
+        reply_to_address=reply_to_address,
+        correlation_tag=correlation_tag,
+        is_simulated=(active_provider == "log"),
+        retry_count=0,
+        idempotency_key=idempotency_key,
     )
     db.add(notif)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        if idempotency_key:
+            existing = db.scalar(
+                select(EmailNotification).where(EmailNotification.idempotency_key == idempotency_key)
+            )
+            if existing is not None:
+                return EmailNotificationOut.model_validate(existing)
+        raise
+
+    # Attempt outbound delivery
+    attempt = _dispatch_email(
+        recipient=clean_recipient,
+        subject=subject,
+        text_body=body,
+        html_body=html_body,
+        reply_to=reply_to_address,
+        correlation_tag=correlation_tag,
+    )
+    notif.provider = attempt.provider
+    notif.delivery_status = attempt.delivery_status
+    notif.is_simulated = attempt.is_simulated
+    notif.provider_message_id = attempt.provider_message_id
+    notif.error_message = attempt.error_message
+    notif.sent_at = attempt.sent_at
+
     if commit:
         db.commit()
         db.refresh(notif)
@@ -128,32 +368,56 @@ def record_and_send_email(
     return EmailNotificationOut.model_validate(notif)
 
 
-def send_order_confirmation_email(db: Session, order: Order, customer: Customer) -> EmailNotificationOut:
-    """Send automated order confirmation email right after order placement."""
-    item_lines = [
-        f"  - {item.product.brand if item.product else ''} "
-        f"{item.product.name if item.product else f'Product #{item.product_id}'} "
-        f"(Size {item.size} x {item.quantity}) — ₹{item.price * item.quantity:.2f}"
-        for item in order.items
-    ]
-    subject = f"Myntra AI Order Confirmed — Order #{order.order_id}"
-    body = (
-        f"Hi {customer.name},\n\n"
-        f"Thank you for shopping with Myntra AI! Your order #{order.order_id} has been confirmed.\n\n"
-        f"Items:\n" + "\n".join(item_lines) + "\n\n"
-        f"Official Total: ₹{order.total:.2f}\n"
-        f"Delivery Address: {order.delivery_address}\n\n"
-        f"We will send you another email as soon as your package ships.\n"
-        f"— Myntra AI Shopping Team"
+def retry_email_notification_service(db: Session, *, notification_id: int) -> EmailNotificationOut:
+    """
+    Safely retry a FAILED (or previously simulated LOGGED) email notification.
+    Never re-sends an email that already succeeded (`delivery_status == 'SENT'`).
+    """
+    notif = db.get(EmailNotification, notification_id)
+    if notif is None:
+        raise NotFoundError(f"Email notification #{notification_id} was not found.")
+
+    if notif.delivery_status == "SENT" and not notif.is_simulated:
+        raise ValidationError(
+            f"Email notification #{notification_id} was already delivered (SENT) and cannot be duplicated."
+        )
+
+    attempt = _dispatch_email(
+        recipient=notif.recipient_email,
+        subject=notif.subject,
+        text_body=notif.body,
+        html_body=notif.html_body,
+        reply_to=notif.reply_to_address,
+        correlation_tag=notif.correlation_tag,
     )
+    notif.retry_count = (notif.retry_count or 0) + 1
+    notif.provider = attempt.provider
+    notif.delivery_status = attempt.delivery_status
+    notif.is_simulated = attempt.is_simulated
+    notif.provider_message_id = attempt.provider_message_id
+    notif.error_message = attempt.error_message
+    notif.sent_at = attempt.sent_at
+
+    db.commit()
+    db.refresh(notif)
+    return EmailNotificationOut.model_validate(notif)
+
+
+def send_order_confirmation_email(db: Session, order: Order, customer: Customer) -> EmailNotificationOut:
+    """Send automated Order Confirmation email strictly to the order owner's registered email."""
+    rendered = render_order_confirmation_email(order, customer)
     return record_and_send_email(
         db,
         customer_id=customer.customer_id,
         recipient_email=customer.email,
         event_type="ORDER_CONFIRMATION",
-        subject=subject,
-        body=body,
+        subject=rendered.subject,
+        body=rendered.text_body,
+        html_body=rendered.html_body,
         order_id=order.order_id,
+        reply_to_address=rendered.reply_to,
+        correlation_tag=rendered.correlation_tag,
+        idempotency_key=f"order_confirmation:{order.order_id}",
         commit=True,
     )
 
@@ -166,38 +430,54 @@ def send_shipping_update_email(
     carrier: str = "Myntra Express",
     tracking_code: str | None = None,
 ) -> EmailNotificationOut:
-    """Send automated shipping or delivery update email when an order status advances."""
+    """Send automated Shipping or Delivery Update email strictly to the order owner's registered email."""
     event_type = "DELIVERY_UPDATE" if order.status == "DELIVERED" else "SHIPPING_UPDATE"
-    code = tracking_code or f"MYN{order.order_id:06d}"
-
-    if order.status == "DELIVERED":
-        subject = f"Your Myntra Order #{order.order_id} Has Been Delivered!"
-        body = (
-            f"Hi {customer.name},\n\n"
-            f"Great news! Your order #{order.order_id} (₹{order.total:.2f}) has been delivered to:\n"
-            f"{order.delivery_address}\n\n"
-            f"Need a return? You have 15 days from delivery to start a return via chat or email.\n"
-            f"— Myntra AI Shopping Team"
-        )
-    else:
-        subject = f"Shipping Update: Order #{order.order_id} is now {order.status}"
-        body = (
-            f"Hi {customer.name},\n\n"
-            f"Your Myntra order #{order.order_id} is now {order.status}!\n"
-            f"Carrier: {carrier}\n"
-            f"Tracking ID: {code}\n"
-            f"Delivery Address: {order.delivery_address}\n\n"
-            f"— Myntra AI Shopping Team"
-        )
-
+    idempotency_key = (
+        f"delivery_update:{order.order_id}"
+        if order.status == "DELIVERED"
+        else f"shipping_update:{order.order_id}"
+    )
+    rendered = render_shipping_or_delivery_email(
+        order,
+        customer,
+        carrier=carrier,
+        tracking_code=tracking_code,
+    )
     return record_and_send_email(
         db,
         customer_id=customer.customer_id,
         recipient_email=customer.email,
         event_type=event_type,
-        subject=subject,
-        body=body,
+        subject=rendered.subject,
+        body=rendered.text_body,
+        html_body=rendered.html_body,
         order_id=order.order_id,
+        reply_to_address=rendered.reply_to,
+        correlation_tag=rendered.correlation_tag,
+        idempotency_key=idempotency_key,
+        commit=True,
+    )
+
+
+def send_return_reason_prompt_email(
+    db: Session,
+    *,
+    order: Order,
+    customer: Customer,
+) -> EmailNotificationOut:
+    """Send Step 1 prompt asking the customer to reply with their return reason."""
+    rendered = render_return_reason_prompt_email(order, customer)
+    return record_and_send_email(
+        db,
+        customer_id=customer.customer_id,
+        recipient_email=customer.email,
+        event_type="RETURN_REASON_PROMPT",
+        subject=rendered.subject,
+        body=rendered.text_body,
+        html_body=rendered.html_body,
+        order_id=order.order_id,
+        reply_to_address=rendered.reply_to,
+        correlation_tag=rendered.correlation_tag,
         commit=True,
     )
 
@@ -209,24 +489,20 @@ def send_return_confirmation_email(
     customer: Customer,
     ret: ReturnRequest,
 ) -> EmailNotificationOut:
-    """Send automated return confirmation email after return request creation."""
-    subject = f"Return Request #{ret.return_id} Received — Order #{order.order_id}"
-    body = (
-        f"Hi {customer.name},\n\n"
-        f"Your return request (#{ret.return_id}) for Order #{order.order_id} has been registered.\n"
-        f"Reason: {ret.reason}\n"
-        f"Current Status: {ret.status}\n\n"
-        f"Our courier partner will contact you for pickup shortly.\n"
-        f"— Myntra AI Shopping Team"
-    )
+    """Send automated Return Confirmation email after return request creation."""
+    rendered = render_return_confirmation_email(order, customer, ret)
     return record_and_send_email(
         db,
         customer_id=customer.customer_id,
         recipient_email=customer.email,
         event_type="RETURN_CONFIRMATION",
-        subject=subject,
-        body=body,
+        subject=rendered.subject,
+        body=rendered.text_body,
+        html_body=rendered.html_body,
         order_id=order.order_id,
+        reply_to_address=rendered.reply_to,
+        correlation_tag=rendered.correlation_tag,
+        idempotency_key=f"return_confirmation:{ret.return_id}",
         commit=True,
     )
 
@@ -251,15 +527,8 @@ def process_inbound_return_email(
     body: str,
 ) -> InboundReturnEmailResult:
     """
-    Process an automated email-based return request.
-
-    Security & Business Rules:
-    1. Identifies the customer STRICTLY by `customers.email == sender_email`
-       (never trusts an arbitrary customer_id in the email body).
-    2. Extracts `order_id` from subject/body using strict regex.
-    3. Invokes `start_return_service()` which enforces ownership, delivered status,
-       15-day delivery window, and no duplicate returns.
-    4. Sends and logs an automated confirmation OR polite policy-rejection reply email.
+    Process an automated email-based return request (legacy single-step helper
+    preserved for Day 5 compatibility; Phase 4 adds the verified two-step webhook).
     """
     from backend.app.services.order_service import start_return_service
 
@@ -283,7 +552,6 @@ def process_inbound_return_email(
             order_id=order_id,
             reason=reason,
         )
-        # Fetch the return confirmation notification automatically logged by start_return_service
         latest = db.scalar(
             select(EmailNotification)
             .where(
@@ -303,20 +571,19 @@ def process_inbound_return_email(
             reply_notification=EmailNotificationOut.model_validate(latest) if latest else None,
         )
     except ShoppingAppError as exc:
-        # Log polite automated rejection email (do not expose another customer's private order details)
+        rendered = render_return_rejected_email(
+            customer=customer,
+            order_id=order_id,
+            reason_message=exc.message,
+        )
         reply = record_and_send_email(
             db,
             customer_id=customer.customer_id,
             recipient_email=customer.email,
             event_type="RETURN_REJECTED",
-            subject=f"Return Request Update — Order #{order_id}",
-            body=(
-                f"Hi {customer.name},\n\n"
-                f"We received your email return request for Order #{order_id}, however we could not "
-                f"process it for the following reason:\n{exc.message}\n\n"
-                f"If you need further help, reply to connect with our human support team.\n"
-                f"— Myntra AI Shopping Team"
-            ),
+            subject=rendered.subject,
+            body=rendered.text_body,
+            html_body=rendered.html_body,
             order_id=order_id if exc.error_code != "ACCESS_DENIED" else None,
             commit=True,
         )

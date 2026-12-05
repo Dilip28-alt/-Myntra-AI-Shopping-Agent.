@@ -14,7 +14,10 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime, timezone
 from decimal import Decimal
+import logging
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
@@ -194,23 +197,30 @@ def create_support_ticket_service(
     db.commit()
     db.refresh(ticket)
 
-    record_and_send_email(
-        db,
-        customer_id=customer.customer_id,
-        recipient_email=customer.email,
-        event_type="SUPPORT_HANDOFF",
-        subject=f"Human Support Ticket #{ticket.ticket_id} Opened",
-        body=(
-            f"Hi {customer.name},\n\n"
-            f"We have escalated your request to our human support team (Ticket #{ticket.ticket_id}).\n"
-            f"Priority: {ticket.priority}\n"
-            f"Summary: {ticket.issue_summary}\n\n"
-            f"A support specialist will follow up with you shortly.\n"
-            f"— Myntra AI Customer Care"
-        ),
-        order_id=order_id,
-        commit=True,
-    )
+    try:
+        from backend.app.utils.email_templates import render_support_handoff_email
+
+        rendered = render_support_handoff_email(
+            customer=customer,
+            ticket_id=ticket.ticket_id,
+            priority=ticket.priority,
+            issue_summary=ticket.issue_summary,
+        )
+        record_and_send_email(
+            db,
+            customer_id=customer.customer_id,
+            recipient_email=customer.email,
+            event_type="SUPPORT_HANDOFF",
+            subject=rendered.subject,
+            body=rendered.text_body,
+            html_body=rendered.html_body,
+            order_id=order_id,
+            idempotency_key=f"support_handoff:{ticket.ticket_id}",
+            commit=True,
+        )
+    except Exception:
+        logger.exception("Support ticket #%s created, but email notification failed.", ticket.ticket_id)
+        db.rollback()
 
     return SupportTicketOut(
         ticket_id=ticket.ticket_id,
@@ -258,19 +268,26 @@ def list_admin_orders(db: Session, *, status: str | None = None, limit: int = 10
 
 
 def admin_update_order_status(db: Session, *, order_id: int, new_status: str) -> AdminOrderOut:
-    """Update an order's lifecycle status and trigger shipping/delivery emails automatically."""
+    """
+    Update an order's lifecycle status and trigger shipping/delivery emails ONLY
+    when the order genuinely transitions INTO `SHIPPED` or `DELIVERED`.
+    """
     norm = new_status.strip().upper()
     if norm not in VALID_ORDER_STATUSES:
         raise ValidationError(f"Invalid order status '{new_status}'. Allowed: {', '.join(VALID_ORDER_STATUSES)}")
 
     order = db.scalar(
         select(Order)
-        .options(selectinload(Order.customer), selectinload(Order.items))
+        .options(
+            selectinload(Order.customer),
+            selectinload(Order.items).selectinload(OrderItem.product),
+        )
         .where(Order.order_id == order_id)
     )
     if order is None:
         raise NotFoundError(f"Order #{order_id} was not found.")
 
+    previous_status = order.status
     order.status = norm
     if norm == "DELIVERED" and order.delivered_at is None:
         order.delivered_at = datetime.now(timezone.utc)
@@ -278,8 +295,18 @@ def admin_update_order_status(db: Session, *, order_id: int, new_status: str) ->
     db.commit()
     db.refresh(order)
 
-    if norm in ("SHIPPED", "DELIVERED") and order.customer is not None:
-        send_shipping_update_email(db, order=order, customer=order.customer)
+    # Phase 3: Only send shipping/delivery email on an actual transition into SHIPPED/DELIVERED,
+    # isolated after commit so an email failure never breaks admin order management.
+    if previous_status != norm and norm in ("SHIPPED", "DELIVERED") and order.customer is not None:
+        try:
+            send_shipping_update_email(db, order=order, customer=order.customer)
+        except Exception:
+            logger.exception(
+                "Order #%s status updated to %s, but shipping/delivery email failed.",
+                order.order_id,
+                norm,
+            )
+            db.rollback()
 
     return AdminOrderOut(
         order_id=order.order_id,

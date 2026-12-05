@@ -140,6 +140,20 @@ export default function AdminDashboard({ onError }) {
     }
   }
 
+  async function handleRetryEmail(notificationId) {
+    try {
+      const updated = await api.admin.retryNotification(notificationId);
+      showToast(
+        updated.delivery_status === 'SENT'
+          ? `Email #${notificationId} delivered successfully via ${updated.provider}!`
+          : `Email #${notificationId} retry status: ${updated.delivery_status} (${updated.provider}).`
+      );
+      await loadDashboard();
+    } catch (err) {
+      onError?.(err.message);
+    }
+  }
+
   return (
     <div className="mx-auto w-full max-w-7xl space-y-5 p-4 sm:px-6">
       {/* Header Bar */}
@@ -495,29 +509,98 @@ export default function AdminDashboard({ onError }) {
 
         {/* 5. AUTOMATED EMAIL AUDIT LOG */}
         {section === 'emails' && (
-          <div className="space-y-2.5 p-4">
-            <h3 className="text-sm font-extrabold text-myntra-ink">Automated Email Notification Audit Log</h3>
+          <div className="space-y-3 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-myntra-ink">
+                  Automated Email Notification Audit Log
+                </h3>
+                <p className="text-[11px] text-myntra-muted">
+                  Every email uses the customer&apos;s own registered PostgreSQL email address. Live vs simulated delivery is explicitly labeled.
+                </p>
+              </div>
+            </div>
             {emails.length === 0 ? (
               <p className="py-8 text-center text-xs text-myntra-muted">
                 No automated emails logged yet. Place an order or update an order to SHIPPED!
               </p>
             ) : (
-              emails.map((e) => (
-                <div key={e.notification_id} className="rounded-xl border border-myntra-border p-3 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-extrabold text-myntra-ink">{e.subject}</span>
-                    <span className="rounded-full bg-myntra-blush px-2 py-0.5 text-[10px] font-bold text-myntra-pink">
-                      {e.event_type} • {e.delivery_status}
-                    </span>
+              emails.map((e) => {
+                const isLiveSent = e.delivery_status === 'SENT' && !e.is_simulated;
+                const isFailed = e.delivery_status === 'FAILED';
+                const statusBadgeClass = isLiveSent
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : isFailed
+                  ? 'bg-red-100 text-red-800'
+                  : 'bg-amber-100 text-amber-800';
+                const statusLabel = isLiveSent
+                  ? `LIVE SENT (${(e.provider || 'live').toUpperCase()})`
+                  : isFailed
+                  ? `FAILED (${(e.provider || 'error').toUpperCase()})`
+                  : `SIMULATED (${(e.provider || 'log').toUpperCase()})`;
+
+                return (
+                  <div key={e.notification_id} className="rounded-xl border border-myntra-border p-3.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-extrabold text-myntra-ink">{e.subject}</span>
+                        {e.order_id && (
+                          <span className="rounded bg-myntra-surface px-1.5 py-0.5 text-[10px] font-bold text-myntra-ink">
+                            Order #{e.order_id}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded-full bg-myntra-blush px-2 py-0.5 text-[10px] font-bold text-myntra-pink">
+                          {e.event_type}
+                        </span>
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${statusBadgeClass}`}>
+                          {statusLabel}
+                        </span>
+                        {!isLiveSent && (
+                          <button
+                            type="button"
+                            onClick={() => handleRetryEmail(e.notification_id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-myntra-border bg-white px-2 py-0.5 text-[10px] font-extrabold text-myntra-ink hover:border-myntra-pink hover:text-myntra-pink"
+                          >
+                            <RefreshCw className="h-2.5 w-2.5" />
+                            Retry{e.retry_count > 0 ? ` (${e.retry_count})` : ''}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-myntra-muted">
+                      <span>
+                        <strong>To:</strong> {e.recipient_email}
+                      </span>
+                      <span>
+                        <strong>Created:</strong> {new Date(e.created_at).toLocaleString('en-IN')}
+                      </span>
+                      {e.sent_at && (
+                        <span>
+                          <strong>Sent:</strong> {new Date(e.sent_at).toLocaleString('en-IN')}
+                        </span>
+                      )}
+                      {e.provider_message_id && (
+                        <span className="font-mono text-[10px]">
+                          ID: {e.provider_message_id}
+                        </span>
+                      )}
+                    </div>
+
+                    {e.error_message && (
+                      <div className="mt-2 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] font-semibold text-red-700">
+                        Provider Error: {e.error_message}
+                      </div>
+                    )}
+
+                    <pre className="mt-2 whitespace-pre-wrap rounded-lg bg-myntra-surface/60 p-2.5 font-sans text-[11px] text-myntra-ink">
+                      {e.body}
+                    </pre>
                   </div>
-                  <p className="mt-1 text-[11px] text-myntra-muted">
-                    To: {e.recipient_email} • {new Date(e.created_at).toLocaleString('en-IN')}
-                  </p>
-                  <pre className="mt-2 whitespace-pre-wrap rounded-lg bg-myntra-surface/60 p-2.5 font-sans text-[11px] text-myntra-ink">
-                    {e.body}
-                  </pre>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         )}

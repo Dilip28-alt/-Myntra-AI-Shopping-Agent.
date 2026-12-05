@@ -195,32 +195,46 @@ CREATE TABLE IF NOT EXISTS pending_checkouts (
 
 CREATE INDEX IF NOT EXISTS idx_pending_checkouts_status ON pending_checkouts (status);
 
--- 10. EMAIL NOTIFICATIONS (Day 5: Automated order, shipping & return emails)
+-- 10. EMAIL NOTIFICATIONS (Day 5 + Phase 3: Multi-customer outbound email audit log)
 CREATE TABLE IF NOT EXISTS email_notifications (
-    notification_id SERIAL PRIMARY KEY,
-    customer_id     INTEGER      NOT NULL REFERENCES customers (customer_id) ON DELETE CASCADE,
-    order_id        INTEGER      REFERENCES orders (order_id) ON DELETE SET NULL,
-    event_type      VARCHAR(40)  NOT NULL,
-    recipient_email VARCHAR(255) NOT NULL,
-    subject         VARCHAR(255) NOT NULL,
-    body            TEXT         NOT NULL,
-    delivery_status VARCHAR(20)  NOT NULL DEFAULT 'LOGGED',
-    created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    notification_id     SERIAL PRIMARY KEY,
+    customer_id         INTEGER      NOT NULL REFERENCES customers (customer_id) ON DELETE CASCADE,
+    order_id            INTEGER      REFERENCES orders (order_id) ON DELETE SET NULL,
+    event_type          VARCHAR(40)  NOT NULL,
+    recipient_email     VARCHAR(255) NOT NULL,
+    subject             VARCHAR(255) NOT NULL,
+    body                TEXT         NOT NULL,
+    html_body           TEXT,
+    delivery_status     VARCHAR(20)  NOT NULL DEFAULT 'PENDING',
+    provider            VARCHAR(20)  NOT NULL DEFAULT 'log',
+    provider_message_id VARCHAR(160),
+    reply_to_address    VARCHAR(255),
+    correlation_tag     VARCHAR(80),
+    is_simulated        BOOLEAN      NOT NULL DEFAULT TRUE,
+    error_message       TEXT,
+    retry_count         INTEGER      NOT NULL DEFAULT 0,
+    idempotency_key     VARCHAR(120) UNIQUE,
+    sent_at             TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
 
     CONSTRAINT ck_email_notifications_valid_event CHECK (
         event_type IN (
             'ORDER_CONFIRMATION', 'SHIPPING_UPDATE', 'DELIVERY_UPDATE',
-            'RETURN_CONFIRMATION', 'RETURN_REJECTED', 'SUPPORT_HANDOFF'
+            'RETURN_REASON_PROMPT', 'RETURN_CONFIRMATION', 'RETURN_REJECTED', 'SUPPORT_HANDOFF'
         )
     ),
     CONSTRAINT ck_email_notifications_valid_status CHECK (
-        delivery_status IN ('LOGGED', 'SENT', 'FAILED')
+        delivery_status IN ('PENDING', 'LOGGED', 'SENT', 'FAILED')
+    ),
+    CONSTRAINT ck_email_notifications_valid_provider CHECK (
+        provider IN ('log', 'smtp', 'resend')
     )
 );
 
 CREATE INDEX IF NOT EXISTS idx_email_notifications_customer_id ON email_notifications (customer_id);
 CREATE INDEX IF NOT EXISTS idx_email_notifications_order_id ON email_notifications (order_id);
 CREATE INDEX IF NOT EXISTS idx_email_notifications_event_type ON email_notifications (event_type);
+CREATE INDEX IF NOT EXISTS idx_email_notifications_delivery_status ON email_notifications (delivery_status);
 
 -- 11. CHAT LOGS (Day 6: Admin AI chat monitoring & analytics)
 CREATE TABLE IF NOT EXISTS chat_logs (

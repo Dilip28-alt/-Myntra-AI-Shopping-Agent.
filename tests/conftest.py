@@ -23,6 +23,17 @@ if str(PROJECT_ROOT) not in sys.path:
 from backend.app.database import create_session, get_engine
 
 
+@pytest.fixture(autouse=True)
+def _default_offline_email_mode_for_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Prevent automated pytest runs from sending real SMTP/Resend emails to fake
+    seeded addresses (e.g. `@example.com` / `@myntra-demo.in`).
+    Tests that verify SMTP or Resend providers override `EMAIL_MODE` explicitly
+    with mocked network/SMTP clients.
+    """
+    monkeypatch.setenv("EMAIL_MODE", "log")
+
+
 @pytest.fixture(scope="function")
 def db_session() -> Generator[Session, None, None]:
     """Read/write session connected to PostgreSQL, closed after each test."""

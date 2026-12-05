@@ -48,7 +48,10 @@ from backend.app.services.auth_service import (
     list_admin_invitations_service,
     revoke_admin_invitation_service,
 )
-from backend.app.services.email_service import EmailNotificationOut
+from backend.app.services.email_service import (
+    EmailNotificationOut,
+    retry_email_notification_service,
+)
 
 admin_router = APIRouter(prefix="/api/admin", tags=["Admin Dashboard"])
 support_router = APIRouter(prefix="/api/support", tags=["Human Support Handoff"])
@@ -189,6 +192,19 @@ def admin_update_support_ticket_endpoint(
 )
 def admin_notifications_endpoint(db: Session = Depends(get_db)) -> list[EmailNotificationOut]:
     return list_all_notifications_admin(db)
+
+
+@admin_router.post(
+    "/notifications/{notification_id}/retry",
+    response_model=EmailNotificationOut,
+    dependencies=[Depends(require_admin_user)],
+    summary="Safely retry a FAILED or simulated email notification",
+)
+def admin_retry_notification_endpoint(
+    notification_id: int,
+    db: Session = Depends(get_db),
+) -> EmailNotificationOut:
+    return retry_email_notification_service(db, notification_id=notification_id)
 
 
 # ==============================================================================
