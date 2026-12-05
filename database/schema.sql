@@ -252,23 +252,62 @@ CREATE INDEX IF NOT EXISTS idx_chat_logs_customer_id ON chat_logs (customer_id);
 CREATE INDEX IF NOT EXISTS idx_chat_logs_session_id ON chat_logs (session_id);
 CREATE INDEX IF NOT EXISTS idx_chat_logs_created_at ON chat_logs (created_at);
 
--- 12. SUPPORT TICKETS (Day 6: Human support handoff queue)
+-- 12. SUPPORT TICKETS (Day 6 + Phase 5: Human support handoff queue with conversation summary)
 CREATE TABLE IF NOT EXISTS support_tickets (
-    ticket_id        SERIAL PRIMARY KEY,
-    customer_id      INTEGER      NOT NULL REFERENCES customers (customer_id) ON DELETE CASCADE,
-    order_id         INTEGER      REFERENCES orders (order_id) ON DELETE SET NULL,
-    session_id       VARCHAR(100),
-    issue_summary    TEXT         NOT NULL,
-    priority         VARCHAR(20)  NOT NULL DEFAULT 'MEDIUM',
-    status           VARCHAR(20)  NOT NULL DEFAULT 'OPEN',
-    assigned_agent   VARCHAR(120),
-    resolution_notes TEXT,
-    created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
-    updated_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    ticket_id            SERIAL PRIMARY KEY,
+    customer_id          INTEGER      NOT NULL REFERENCES customers (customer_id) ON DELETE CASCADE,
+    order_id             INTEGER      REFERENCES orders (order_id) ON DELETE SET NULL,
+    session_id           VARCHAR(100),
+    issue_summary        TEXT         NOT NULL,
+    conversation_summary TEXT,
+    escalated_reason     VARCHAR(40)  NOT NULL DEFAULT 'CUSTOMER_REQUEST',
+    priority             VARCHAR(20)  NOT NULL DEFAULT 'MEDIUM',
+    status               VARCHAR(20)  NOT NULL DEFAULT 'OPEN',
+    assigned_agent       VARCHAR(120),
+    resolution_notes     TEXT,
+    created_at           TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at           TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
 
     CONSTRAINT ck_support_tickets_valid_priority CHECK (priority IN ('LOW', 'MEDIUM', 'HIGH')),
-    CONSTRAINT ck_support_tickets_valid_status CHECK (status IN ('OPEN', 'IN_PROGRESS', 'RESOLVED'))
+    CONSTRAINT ck_support_tickets_valid_status CHECK (status IN ('OPEN', 'IN_PROGRESS', 'RESOLVED')),
+    CONSTRAINT ck_support_tickets_valid_reason CHECK (
+        escalated_reason IN ('CUSTOMER_REQUEST', 'AI_UNRESOLVED', 'MANUAL_BUTTON')
+    )
 );
 
 CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets (status);
 CREATE INDEX IF NOT EXISTS idx_support_tickets_customer_id ON support_tickets (customer_id);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_session_id ON support_tickets (session_id);
+
+-- 15. CHAT SESSIONS (Phase 5: Persistent conversation sessions for AI & Human Support)
+CREATE TABLE IF NOT EXISTS chat_sessions (
+    session_id  VARCHAR(100) PRIMARY KEY,
+    customer_id INTEGER      NOT NULL REFERENCES customers (customer_id) ON DELETE CASCADE,
+    status      VARCHAR(20)  NOT NULL DEFAULT 'ACTIVE',
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT ck_chat_sessions_valid_status CHECK (status IN ('ACTIVE', 'ESCALATED', 'RESOLVED'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_customer_id ON chat_sessions (customer_id);
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated_at ON chat_sessions (updated_at);
+
+-- 16. CHAT MESSAGES (Phase 5: Persistent CUSTOMER, AI, and HUMAN_AGENT messages)
+CREATE TABLE IF NOT EXISTS chat_messages (
+    message_id   SERIAL PRIMARY KEY,
+    session_id   VARCHAR(100) NOT NULL REFERENCES chat_sessions (session_id) ON DELETE CASCADE,
+    customer_id  INTEGER      NOT NULL REFERENCES customers (customer_id) ON DELETE CASCADE,
+    ticket_id    INTEGER      REFERENCES support_tickets (ticket_id) ON DELETE SET NULL,
+    sender_role  VARCHAR(20)  NOT NULL,
+    sender_name  VARCHAR(120),
+    message_text TEXT         NOT NULL,
+    created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT ck_chat_messages_valid_sender_role CHECK (sender_role IN ('CUSTOMER', 'AI', 'HUMAN_AGENT'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id ON chat_messages (session_id);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_customer_id ON chat_messages (customer_id);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_ticket_id ON chat_messages (ticket_id);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_created_at ON chat_messages (created_at);

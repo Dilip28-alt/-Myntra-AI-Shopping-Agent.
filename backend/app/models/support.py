@@ -1,6 +1,15 @@
 """
-SQLAlchemy ORM models for Day 6 Chat Monitoring (`chat_logs`) and
-Human Support Handoff (`support_tickets`).
+SQLAlchemy ORM models for Chat Monitoring (`chat_logs`), Persistent Conversations
+(`chat_sessions`, `chat_messages`), and Human Support Handoff (`support_tickets`).
+
+Phase 5 Upgrade (Requirement D — Human Handoff):
+- `chat_sessions`: Tracks every customer chat session and whether it is `ACTIVE`,
+  `ESCALATED` to human support, or `RESOLVED`.
+- `chat_messages`: Persists every message (`CUSTOMER`, `AI`, `HUMAN_AGENT`) in
+  PostgreSQL so conversations survive restarts, admins can read full context when
+  opening a ticket, and human replies appear live inside the customer's chat UI.
+- `support_tickets`: Adds `conversation_summary` (short auto-generated summary of
+  the chat) and `escalated_reason` (`CUSTOMER_REQUEST` | `AI_UNRESOLVED` | `MANUAL_BUTTON`).
 """
 
 from __future__ import annotations
@@ -24,10 +33,13 @@ from backend.app.database import Base
 
 VALID_TICKET_PRIORITIES = ("LOW", "MEDIUM", "HIGH")
 VALID_TICKET_STATUSES = ("OPEN", "IN_PROGRESS", "RESOLVED")
+VALID_CHAT_SESSION_STATUSES = ("ACTIVE", "ESCALATED", "RESOLVED")
+VALID_MESSAGE_SENDER_ROLES = ("CUSTOMER", "AI", "HUMAN_AGENT")
+VALID_ESCALATION_REASONS = ("CUSTOMER_REQUEST", "AI_UNRESOLVED", "MANUAL_BUTTON")
 
 
 class ChatLog(Base):
-    """Persistent log of AI shopping assistant conversations for admin monitoring."""
+    """Persistent turn-level log of AI shopping assistant conversations for admin monitoring."""
 
     __tablename__ = "chat_logs"
 
@@ -55,6 +67,40 @@ class ChatLog(Base):
     )
 
 
+class ChatSession(Base):
+    """Persistent customer conversation session supporting live AI & Human Support handoff."""
+
+    __tablename__ = "chat_sessions"
+
+    session_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    customer_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("customers.customer_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="ACTIVE")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('ACTIVE', 'ESCALATED', 'RESOLVED')",
+            name="ck_chat_sessions_valid_status",
+        ),
+        Index("idx_chat_sessions_customer_id", "customer_id"),
+        Index("idx_chat_sessions_updated_at", "updated_at"),
+    )
+
+
 class SupportTicket(Base):
     """Human support handoff queue for escalated customer issues."""
 
@@ -73,6 +119,12 @@ class SupportTicket(Base):
     )
     session_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     issue_summary: Mapped[str] = mapped_column(Text, nullable=False)
+    conversation_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    escalated_reason: Mapped[str] = mapped_column(
+        String(40),
+        nullable=False,
+        default="CUSTOMER_REQUEST",
+    )
     priority: Mapped[str] = mapped_column(String(20), nullable=False, default="MEDIUM")
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="OPEN")
     assigned_agent: Mapped[str | None] = mapped_column(String(120), nullable=True)
@@ -98,6 +150,53 @@ class SupportTicket(Base):
             "status IN ('OPEN', 'IN_PROGRESS', 'RESOLVED')",
             name="ck_support_tickets_valid_status",
         ),
+        CheckConstraint(
+            "escalated_reason IN ('CUSTOMER_REQUEST', 'AI_UNRESOLVED', 'MANUAL_BUTTON')",
+            name="ck_support_tickets_valid_reason",
+        ),
         Index("idx_support_tickets_status", "status"),
         Index("idx_support_tickets_customer_id", "customer_id"),
+        Index("idx_support_tickets_session_id", "session_id"),
+    )
+
+
+class ChatMessage(Base):
+    """Individual persistent message inside a customer chat session (CUSTOMER, AI, or HUMAN_AGENT)."""
+
+    __tablename__ = "chat_messages"
+
+    message_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(
+        String(100),
+        ForeignKey("chat_sessions.session_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    customer_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("customers.customer_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    ticket_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("support_tickets.ticket_id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    sender_role: Mapped[str] = mapped_column(String(20), nullable=False)
+    sender_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    message_text: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "sender_role IN ('CUSTOMER', 'AI', 'HUMAN_AGENT')",
+            name="ck_chat_messages_valid_sender_role",
+        ),
+        Index("idx_chat_messages_session_id", "session_id"),
+        Index("idx_chat_messages_customer_id", "customer_id"),
+        Index("idx_chat_messages_ticket_id", "ticket_id"),
+        Index("idx_chat_messages_created_at", "created_at"),
     )

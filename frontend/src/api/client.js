@@ -117,6 +117,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ message, session_id: sessionId || null }),
     }),
+  getLatestChatSession: () => request('/api/chat/sessions/latest'),
+  getChatSessionMessages: (sessionId) =>
+    request(`/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`),
   clearChat: (sessionId) =>
     request(`/api/chat/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
   initiateCheckout: () =>
@@ -171,6 +174,12 @@ export const api = {
       }),
     getChats: () => request('/api/admin/chats'),
     getSupportTickets: () => request('/api/admin/support-tickets'),
+    getSupportTicketDetail: (ticketId) => request(`/api/admin/support-tickets/${ticketId}`),
+    replySupportTicket: (ticketId, message, resolveTicket = false) =>
+      request(`/api/admin/support-tickets/${ticketId}/reply`, {
+        method: 'POST',
+        body: JSON.stringify({ message, resolve_ticket: resolveTicket }),
+      }),
     updateSupportTicket: (ticketId, payload) =>
       request(`/api/admin/support-tickets/${ticketId}`, {
         method: 'PATCH',

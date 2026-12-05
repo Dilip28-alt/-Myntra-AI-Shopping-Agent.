@@ -43,6 +43,7 @@ export default function App() {
 
   const [sessionId, setSessionId] = useState(null);
   const [messages, setMessages] = useState([WELCOME_MESSAGE]);
+  const [activeTicket, setActiveTicket] = useState(null);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
 
@@ -82,25 +83,80 @@ export default function App() {
     restoreSession();
   }, []);
 
-  // Load shopper data ONLY when authenticated as a CUSTOMER
+  // Load shopper data + restore persistent chat & human support replies when logged in as CUSTOMER
   useEffect(() => {
     if (!user || user.role !== 'CUSTOMER') return;
     async function loadCustomerData() {
       try {
-        const [cartData, pendingData, ordersData] = await Promise.all([
+        const [cartData, pendingData, ordersData, latestSession] = await Promise.all([
           api.getCart(),
           api.getPendingCheckout(),
           api.getMyOrders(),
+          api.getLatestChatSession().catch(() => null),
         ]);
         setCart(cartData);
         setPendingCheckout(pendingData);
         setOrders(ordersData.orders || []);
+        if (latestSession && latestSession.session_id) {
+          setSessionId(latestSession.session_id);
+          setActiveTicket(latestSession.active_ticket || null);
+          if (latestSession.messages && latestSession.messages.length > 0) {
+            const restored = latestSession.messages.map((m) => ({
+              id: `srv-${m.message_id}`,
+              serverMessageId: m.message_id,
+              role:
+                m.sender_role === 'CUSTOMER'
+                  ? 'user'
+                  : m.sender_role === 'HUMAN_AGENT'
+                  ? 'human_agent'
+                  : 'assistant',
+              senderName: m.sender_name,
+              text: m.message_text,
+              createdAt: m.created_at,
+            }));
+            setMessages([WELCOME_MESSAGE, ...restored]);
+          }
+        }
       } catch (err) {
         setError(err.message);
       }
     }
     loadCustomerData();
   }, [user]);
+
+  // Live poll for human support agent replies whenever the customer has an active session
+  useEffect(() => {
+    if (!user || user.role !== 'CUSTOMER' || !sessionId) return;
+    const intervalMs = activeTicket && activeTicket.status !== 'RESOLVED' ? 4000 : 12000;
+    const timer = setInterval(async () => {
+      try {
+        const history = await api.getChatSessionMessages(sessionId);
+        if (history.active_ticket) {
+          setActiveTicket(history.active_ticket);
+        }
+        const humanMsgs = (history.messages || []).filter((m) => m.sender_role === 'HUMAN_AGENT');
+        if (humanMsgs.length > 0) {
+          setMessages((prev) => {
+            const existingIds = new Set(prev.map((p) => p.serverMessageId).filter(Boolean));
+            const newBubbles = humanMsgs
+              .filter((m) => !existingIds.has(m.message_id))
+              .map((m) => ({
+                id: `srv-${m.message_id}`,
+                serverMessageId: m.message_id,
+                role: 'human_agent',
+                senderName: m.sender_name || 'Human Support Agent',
+                text: m.message_text,
+                createdAt: m.created_at,
+              }));
+            return newBubbles.length > 0 ? [...prev, ...newBubbles] : prev;
+          });
+        }
+      } catch {
+        // Ignore transient background poll errors
+      }
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [user, sessionId, activeTicket]);
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -109,6 +165,7 @@ export default function App() {
   function handleAuthSuccess(loggedInUser) {
     setError(null);
     setSessionId(null);
+    setActiveTicket(null);
     setMessages([WELCOME_MESSAGE]);
     setCart(null);
     setOrders([]);
@@ -126,6 +183,7 @@ export default function App() {
     clearAuthToken();
     setUser(null);
     setSessionId(null);
+    setActiveTicket(null);
     setMessages([WELCOME_MESSAGE]);
     setCart(null);
     setOrders([]);
@@ -173,6 +231,9 @@ export default function App() {
 
       if (res.cart) setCart(res.cart);
       setPendingCheckout(res.pending_checkout || null);
+      if (res.support_ticket) {
+        setActiveTicket(res.support_ticket);
+      }
       if (res.placed_order) {
         refreshOrders();
       }
@@ -318,6 +379,7 @@ export default function App() {
       await api.clearChat(sessionId).catch(() => {});
     }
     setSessionId(null);
+    setActiveTicket(null);
     setMessages([WELCOME_MESSAGE]);
     setError(null);
   }
@@ -331,12 +393,16 @@ export default function App() {
         sessionId,
         'HIGH'
       );
+      if (ticket.session_id && !sessionId) {
+        setSessionId(ticket.session_id);
+      }
+      setActiveTicket(ticket);
       setMessages((prev) => [
         ...prev,
         {
           id: `support-${Date.now()}`,
           role: 'assistant',
-          text: `I've escalated your request to our human support team (Ticket #${ticket.ticket_id}, Priority: ${ticket.priority}). An agent will follow up shortly.`,
+          text: `I've sent a short summary of our chat to our Human Support Queue (Ticket #${ticket.ticket_id}, Priority: ${ticket.priority}). A human specialist will reply directly right here in your chat!`,
         },
       ]);
     } catch (err) {
@@ -426,18 +492,41 @@ export default function App() {
               </button>
             </div>
 
+            {/* Active Human Support Banner */}
+            {activeTicket && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-200 bg-emerald-50 px-4 py-2 text-xs text-emerald-900">
+                <div className="flex items-center gap-2 font-bold">
+                  <Headphones className="h-3.5 w-3.5 text-emerald-700" />
+                  <span>
+                    Human Support Ticket #{activeTicket.ticket_id} • Status: {activeTicket.status}
+                    {activeTicket.assigned_agent ? ` • Agent: ${activeTicket.assigned_agent}` : ' • Waiting for agent'}
+                  </span>
+                </div>
+                <span className="text-[11px] text-emerald-700">
+                  Live agent replies appear automatically below
+                </span>
+              </div>
+            )}
+
             {/* Chat Stream */}
             <div className="thin-scrollbar flex-1 space-y-5 overflow-y-auto p-4 sm:p-5">
               {messages.map((msg) => {
                 const isUser = msg.role === 'user';
+                const isHumanAgent = msg.role === 'human_agent';
                 return (
                   <div
                     key={msg.id}
                     className={`flex gap-3 ${isUser ? 'justify-end' : 'justify-start'}`}
                   >
                     {!isUser && (
-                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-myntra-blush text-myntra-pink">
-                        <Bot className="h-4 w-4" />
+                      <div
+                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${
+                          isHumanAgent
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-myntra-blush text-myntra-pink'
+                        }`}
+                      >
+                        {isHumanAgent ? <Headphones className="h-4 w-4" /> : <Bot className="h-4 w-4" />}
                       </div>
                     )}
 
@@ -446,10 +535,18 @@ export default function App() {
                         isUser ? 'items-end' : 'items-start'
                       }`}
                     >
+                      {isHumanAgent && (
+                        <div className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10px] font-extrabold text-emerald-800">
+                          <Headphones className="h-3 w-3" />
+                          {msg.senderName || 'Human Support Specialist'}
+                        </div>
+                      )}
                       <div
                         className={`whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm leading-relaxed ${
                           isUser
                             ? 'rounded-tr-sm bg-myntra-pink text-white shadow-sm'
+                            : isHumanAgent
+                            ? 'rounded-tl-sm border border-emerald-300 bg-emerald-50 text-emerald-950 shadow-sm'
                             : msg.isError
                             ? 'rounded-tl-sm border border-red-200 bg-red-50 text-red-700'
                             : 'rounded-tl-sm border border-myntra-border bg-myntra-surface/70 text-myntra-ink'

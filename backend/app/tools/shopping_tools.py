@@ -50,6 +50,7 @@ class ToolContext:
 
     db: Session
     customer_id: int
+    session_id: str | None = None
 
 
 # ==============================================================================
@@ -255,7 +256,9 @@ def request_human_support(
         customer_id=ctx.customer_id,
         issue_summary=issue_summary,
         order_id=order_id,
+        session_id=ctx.session_id,
         priority=priority,
+        escalated_reason="CUSTOMER_REQUEST",
     )
     return result.model_dump(mode="json")
 

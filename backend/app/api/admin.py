@@ -26,17 +26,22 @@ from backend.app.services.admin_service import (
     AdminAnalyticsOut,
     AdminOrderOut,
     AdminReturnOut,
+    AdminTicketReplyOut,
+    AdminTicketReplyRequest,
     ChatLogOut,
     CreateSupportHandoffRequest,
+    SupportTicketDetailOut,
     SupportTicketOut,
     UpdateOrderStatusRequest,
     UpdateReturnStatusRequest,
     UpdateSupportTicketRequest,
+    admin_reply_to_support_ticket,
     admin_update_order_status,
     admin_update_return_status,
     admin_update_support_ticket,
     create_support_ticket_service,
     get_admin_analytics,
+    get_admin_support_ticket_detail,
     list_admin_chat_logs,
     list_admin_orders,
     list_admin_returns,
@@ -74,6 +79,7 @@ def customer_support_handoff(
         order_id=payload.order_id,
         session_id=payload.session_id,
         priority=payload.priority,
+        escalated_reason=payload.escalated_reason,
     )
 
 
@@ -162,6 +168,39 @@ def admin_support_tickets_endpoint(
     db: Session = Depends(get_db),
 ) -> list[SupportTicketOut]:
     return list_admin_support_tickets(db, status=status)
+
+
+@admin_router.get(
+    "/support-tickets/{ticket_id}",
+    response_model=SupportTicketDetailOut,
+    dependencies=[Depends(require_admin_user)],
+    summary="Open a support ticket with its short chat summary and full conversation history",
+)
+def admin_support_ticket_detail_endpoint(
+    ticket_id: int,
+    db: Session = Depends(get_db),
+) -> SupportTicketDetailOut:
+    return get_admin_support_ticket_detail(db, ticket_id=ticket_id)
+
+
+@admin_router.post(
+    "/support-tickets/{ticket_id}/reply",
+    response_model=AdminTicketReplyOut,
+    summary="Reply to a customer directly from the Admin Support Queue into their live chat",
+)
+def admin_reply_support_ticket_endpoint(
+    ticket_id: int,
+    payload: AdminTicketReplyRequest,
+    db: Session = Depends(get_db),
+    current_admin: Customer = Depends(require_admin_user),
+) -> AdminTicketReplyOut:
+    return admin_reply_to_support_ticket(
+        db,
+        ticket_id=ticket_id,
+        admin_user=current_admin,
+        message=payload.message,
+        resolve_ticket=payload.resolve_ticket,
+    )
 
 
 @admin_router.patch(

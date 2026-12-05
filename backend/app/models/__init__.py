@@ -24,9 +24,14 @@ from backend.app.models.order import (
 from backend.app.models.pending_checkout import VALID_CHECKOUT_STATUSES, PendingCheckout
 from backend.app.models.product import VALID_CATEGORIES, Product, ProductVariant
 from backend.app.models.support import (
+    VALID_CHAT_SESSION_STATUSES,
+    VALID_ESCALATION_REASONS,
+    VALID_MESSAGE_SENDER_ROLES,
     VALID_TICKET_PRIORITIES,
     VALID_TICKET_STATUSES,
     ChatLog,
+    ChatMessage,
+    ChatSession,
     SupportTicket,
 )
 
@@ -42,6 +47,8 @@ __all__ = [
     "PendingCheckout",
     "EmailNotification",
     "ChatLog",
+    "ChatSession",
+    "ChatMessage",
     "SupportTicket",
     "AdminInvitationCode",
     "AuthSession",
@@ -55,4 +62,7 @@ __all__ = [
     "VALID_EMAIL_PROVIDERS",
     "VALID_TICKET_PRIORITIES",
     "VALID_TICKET_STATUSES",
+    "VALID_CHAT_SESSION_STATUSES",
+    "VALID_MESSAGE_SENDER_ROLES",
+    "VALID_ESCALATION_REASONS",
 ]

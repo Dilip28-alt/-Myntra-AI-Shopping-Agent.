@@ -39,6 +39,10 @@ export default function AdminDashboard({ onError }) {
   const [freshInviteCode, setFreshInviteCode] = useState(null);
 
   const [ticketEdits, setTicketEdits] = useState({});
+  const [expandedTicketId, setExpandedTicketId] = useState(null);
+  const [ticketDetails, setTicketDetails] = useState({});
+  const [replyDrafts, setReplyDrafts] = useState({});
+  const [replySendingId, setReplySendingId] = useState(null);
 
   async function loadDashboard() {
     setLoading(true);
@@ -111,6 +115,42 @@ export default function AdminDashboard({ onError }) {
       await loadDashboard();
     } catch (err) {
       onError?.(err.message);
+    }
+  }
+
+  async function handleToggleTicketChat(ticketId) {
+    if (expandedTicketId === ticketId) {
+      setExpandedTicketId(null);
+      return;
+    }
+    setExpandedTicketId(ticketId);
+    try {
+      const detail = await api.admin.getSupportTicketDetail(ticketId);
+      setTicketDetails((prev) => ({ ...prev, [ticketId]: detail }));
+    } catch (err) {
+      onError?.(err.message);
+    }
+  }
+
+  async function handleSendTicketReply(ticketId, resolveTicket = false) {
+    const text = (replyDrafts[ticketId] || '').trim();
+    if (!text) return;
+    setReplySendingId(ticketId);
+    try {
+      await api.admin.replySupportTicket(ticketId, text, resolveTicket);
+      setReplyDrafts((prev) => ({ ...prev, [ticketId]: '' }));
+      const detail = await api.admin.getSupportTicketDetail(ticketId);
+      setTicketDetails((prev) => ({ ...prev, [ticketId]: detail }));
+      showToast(
+        resolveTicket
+          ? `Reply sent to customer & Ticket #${ticketId} marked RESOLVED!`
+          : `Live reply sent directly to customer's chat (Ticket #${ticketId})!`
+      );
+      await loadDashboard();
+    } catch (err) {
+      onError?.(err.message);
+    } finally {
+      setReplySendingId(null);
     }
   }
 
@@ -412,41 +452,173 @@ export default function AdminDashboard({ onError }) {
         {/* 4. HUMAN SUPPORT HANDOFF QUEUE */}
         {section === 'support' && (
           <div className="space-y-3 p-4">
-            <h3 className="text-sm font-extrabold text-myntra-ink">Human Support Handoff Queue</h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-myntra-ink">Human Support Handoff Queue</h3>
+                <p className="text-[11px] text-myntra-muted">
+                  Review each ticket&apos;s auto-generated chat summary, open the full conversation, and reply live into the customer&apos;s chat.
+                </p>
+              </div>
+            </div>
             {tickets.length === 0 ? (
               <p className="py-8 text-center text-xs text-myntra-muted">
-                No human support tickets yet. Customers can escalate via chat or the Human Help button.
+                No human support tickets yet. Customers can ask for a human in chat or click the Human Help button.
               </p>
             ) : (
               tickets.map((t) => {
                 const draft = ticketEdits[t.ticket_id] || {};
+                const isExpanded = expandedTicketId === t.ticket_id;
+                const detail = ticketDetails[t.ticket_id];
+                const replyText = replyDrafts[t.ticket_id] || '';
+                const sendingReply = replySendingId === t.ticket_id;
+
                 return (
                   <div key={t.ticket_id} className="rounded-xl border border-myntra-border p-4 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-extrabold text-myntra-ink">
                           Ticket #{t.ticket_id} — {t.customer_name} ({t.customer_email})
                         </span>
                         {t.order_id && (
-                          <span className="ml-2 rounded bg-myntra-surface px-1.5 py-0.5 font-bold">
+                          <span className="rounded bg-myntra-surface px-1.5 py-0.5 font-bold">
                             Order #{t.order_id}
                           </span>
                         )}
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
+                          {t.escalated_reason || 'CUSTOMER_REQUEST'} • {t.message_count || 0} msg(s)
+                        </span>
                       </div>
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                          t.priority === 'HIGH'
-                            ? 'bg-red-100 text-red-800'
-                            : 'bg-amber-100 text-amber-800'
-                        }`}
-                      >
-                        {t.priority} PRIORITY • {t.status}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                            t.status === 'RESOLVED'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : t.priority === 'HIGH'
+                              ? 'bg-red-100 text-red-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {t.priority} PRIORITY • {t.status}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleTicketChat(t.ticket_id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-myntra-ink px-2.5 py-1 text-[11px] font-extrabold text-white hover:bg-myntra-ink/90"
+                        >
+                          <MessageSquare className="h-3 w-3" />
+                          {isExpanded ? 'Hide Chat' : 'Open Chat & Reply'}
+                        </button>
+                      </div>
                     </div>
 
-                    <p className="mt-2 rounded-lg bg-myntra-surface/70 p-2.5 text-myntra-ink">
-                      {t.issue_summary}
-                    </p>
+                    {/* Short Auto-Generated Chat Summary */}
+                    <div className="mt-2.5 rounded-lg border border-amber-200 bg-amber-50/70 p-2.5 text-myntra-ink">
+                      <p className="text-[10px] font-extrabold uppercase tracking-wider text-amber-800">
+                        Short Chat Summary
+                      </p>
+                      <p className="mt-0.5 text-xs leading-relaxed">
+                        {t.conversation_summary || t.issue_summary}
+                      </p>
+                    </div>
+
+                    {/* Expanded Conversation History + Live Dashboard Reply Composer */}
+                    {isExpanded && (
+                      <div className="mt-3 rounded-xl border border-myntra-border bg-myntra-surface/50 p-3">
+                        <div className="mb-2 flex items-center justify-between">
+                          <span className="text-[11px] font-extrabold uppercase tracking-wider text-myntra-ink">
+                            Conversation History (Live Customer Chat)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const refreshed = await api.admin.getSupportTicketDetail(t.ticket_id);
+                              setTicketDetails((prev) => ({ ...prev, [t.ticket_id]: refreshed }));
+                            }}
+                            className="inline-flex items-center gap-1 text-[11px] font-bold text-myntra-pink hover:underline"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            Refresh Thread
+                          </button>
+                        </div>
+
+                        <div className="max-h-64 space-y-2 overflow-y-auto rounded-lg border border-myntra-border bg-white p-3">
+                          {!detail ? (
+                            <p className="py-4 text-center text-[11px] text-myntra-muted">
+                              Loading conversation history...
+                            </p>
+                          ) : detail.messages.length === 0 ? (
+                            <p className="py-4 text-center text-[11px] text-myntra-muted">
+                              No prior chat messages yet. Send a reply below to message the customer directly!
+                            </p>
+                          ) : (
+                            detail.messages.map((m) => {
+                              const isHuman = m.sender_role === 'HUMAN_AGENT';
+                              const isCust = m.sender_role === 'CUSTOMER';
+                              return (
+                                <div
+                                  key={m.message_id}
+                                  className={`rounded-lg p-2.5 text-xs ${
+                                    isHuman
+                                      ? 'ml-6 border border-emerald-200 bg-emerald-50 text-emerald-950'
+                                      : isCust
+                                      ? 'mr-6 border border-pink-200 bg-myntra-blush/50 text-myntra-ink'
+                                      : 'mr-6 border border-myntra-border bg-myntra-surface/70 text-myntra-ink'
+                                  }`}
+                                >
+                                  <div className="mb-1 flex items-center justify-between text-[10px] font-extrabold">
+                                    <span>
+                                      {isHuman
+                                        ? `🎧 ${m.sender_name || 'Human Support Agent'}`
+                                        : isCust
+                                        ? `👤 ${t.customer_name}`
+                                        : '🤖 Myntra AI'}
+                                    </span>
+                                    <span className="font-normal text-myntra-muted">
+                                      {new Date(m.created_at).toLocaleTimeString('en-IN')}
+                                    </span>
+                                  </div>
+                                  <p className="whitespace-pre-wrap leading-relaxed">{m.message_text}</p>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                          <input
+                            type="text"
+                            value={replyText}
+                            onChange={(e) =>
+                              setReplyDrafts((prev) => ({ ...prev, [t.ticket_id]: e.target.value }))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.shiftKey) {
+                                e.preventDefault();
+                                handleSendTicketReply(t.ticket_id, false);
+                              }
+                            }}
+                            placeholder="Write a reply to appear directly in the customer's chat..."
+                            className="flex-1 rounded-lg border border-myntra-border bg-white px-3 py-2 text-xs focus:border-myntra-pink focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={sendingReply || !replyText.trim()}
+                            onClick={() => handleSendTicketReply(t.ticket_id, false)}
+                            className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-50"
+                          >
+                            {sendingReply ? 'Sending...' : 'Send Reply'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={sendingReply || !replyText.trim()}
+                            onClick={() => handleSendTicketReply(t.ticket_id, true)}
+                            className="rounded-lg bg-myntra-ink px-3.5 py-2 text-xs font-extrabold text-white hover:bg-myntra-ink/90 disabled:opacity-50"
+                          >
+                            Send &amp; Resolve
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-4">
                       <select
