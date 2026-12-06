@@ -7,8 +7,12 @@ Usage:
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
+
+# Keep automated evaluation runs in offline log mode so fake test emails never hit SMTP
+os.environ["EMAIL_MODE"] = "log"
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
