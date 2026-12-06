@@ -116,6 +116,16 @@ async def database_unavailable_handler(_request: Request, exc: OperationalError)
     )
 
 
+@app.api_route("/", methods=["GET", "HEAD"], tags=["Health"], summary="API root info")
+def root_info() -> dict[str, str]:
+    return {
+        "service": "Myntra AI Shopping Agent API",
+        "status": "ok",
+        "health": "/health",
+        "docs": "/docs",
+    }
+
+
 @app.get("/health", tags=["Health"], summary="Check API and PostgreSQL health")
 def health_check() -> dict[str, str | bool]:
     db_ok = check_database_connection()
