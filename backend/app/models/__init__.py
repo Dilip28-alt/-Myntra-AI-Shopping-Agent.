@@ -12,7 +12,10 @@ from backend.app.models.notification import (
     VALID_DELIVERY_STATUSES,
     VALID_EMAIL_EVENTS,
     VALID_EMAIL_PROVIDERS,
+    VALID_RETURN_CONV_STATES,
     EmailNotification,
+    EmailReturnConversation,
+    InboundEmailEvent,
 )
 from backend.app.models.order import (
     VALID_ORDER_STATUSES,
@@ -46,6 +49,8 @@ __all__ = [
     "ReturnRequest",
     "PendingCheckout",
     "EmailNotification",
+    "InboundEmailEvent",
+    "EmailReturnConversation",
     "ChatLog",
     "ChatSession",
     "ChatMessage",
@@ -60,6 +65,7 @@ __all__ = [
     "VALID_EMAIL_EVENTS",
     "VALID_DELIVERY_STATUSES",
     "VALID_EMAIL_PROVIDERS",
+    "VALID_RETURN_CONV_STATES",
     "VALID_TICKET_PRIORITIES",
     "VALID_TICKET_STATUSES",
     "VALID_CHAT_SESSION_STATUSES",

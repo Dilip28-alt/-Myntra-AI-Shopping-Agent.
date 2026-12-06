@@ -25,7 +25,9 @@ load_dotenv(dotenv_path=ENV_FILE, override=False)
 
 def normalize_database_url(raw_url: str) -> str:
     """
-    Ensure SQLAlchemy uses the psycopg2 driver for PostgreSQL URLs.
+    Ensure SQLAlchemy uses the psycopg2 driver for PostgreSQL URLs, and upgrade
+    Supabase Session Pooler (`pooler.supabase.com:5432`, capped at 15 clients)
+    to Supavisor Transaction Pooler (`:6543`, 200+ concurrent clients).
 
     Examples:
         postgres://user:pass@host/db    -> postgresql+psycopg2://user:pass@host/db
@@ -33,9 +35,12 @@ def normalize_database_url(raw_url: str) -> str:
     """
     url = raw_url.strip()
     if url.startswith("postgres://"):
-        return "postgresql+psycopg2://" + url[len("postgres://") :]
-    if url.startswith("postgresql://"):
-        return "postgresql+psycopg2://" + url[len("postgresql://") :]
+        url = "postgresql+psycopg2://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+psycopg2://" + url[len("postgresql://") :]
+
+    if "pooler.supabase.com:5432/" in url:
+        url = url.replace("pooler.supabase.com:5432/", "pooler.supabase.com:6543/")
     return url
 
 

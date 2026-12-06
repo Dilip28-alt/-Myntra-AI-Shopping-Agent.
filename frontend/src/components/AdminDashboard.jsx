@@ -33,6 +33,8 @@ export default function AdminDashboard({ onError }) {
   const [chats, setChats] = useState([]);
   const [tickets, setTickets] = useState([]);
   const [emails, setEmails] = useState([]);
+  const [returnConvs, setReturnConvs] = useState([]);
+  const [syncingInbox, setSyncingInbox] = useState(false);
   const [invitations, setInvitations] = useState([]);
   const [newInviteLabel, setNewInviteLabel] = useState('Team Admin Invite');
   const [newInviteUses, setNewInviteUses] = useState(1);
@@ -47,7 +49,7 @@ export default function AdminDashboard({ onError }) {
   async function loadDashboard() {
     setLoading(true);
     try {
-      const [ana, ord, ret, cht, tkt, eml, inv] = await Promise.all([
+      const [ana, ord, ret, cht, tkt, eml, inv, convs] = await Promise.all([
         api.admin.getAnalytics(),
         api.admin.getOrders(statusFilter),
         api.admin.getReturns(),
@@ -55,6 +57,7 @@ export default function AdminDashboard({ onError }) {
         api.admin.getSupportTickets(),
         api.admin.getNotifications(),
         api.admin.getInvitations(),
+        api.admin.getReturnConversations().catch(() => []),
       ]);
       setAnalytics(ana);
       setOrders(ord);
@@ -63,6 +66,7 @@ export default function AdminDashboard({ onError }) {
       setTickets(tkt);
       setEmails(eml);
       setInvitations(inv);
+      setReturnConvs(convs);
     } catch (err) {
       onError?.(`Admin load failed: ${err.message}`);
     } finally {
@@ -191,6 +195,19 @@ export default function AdminDashboard({ onError }) {
       await loadDashboard();
     } catch (err) {
       onError?.(err.message);
+    }
+  }
+
+  async function handleSyncGmailReplies() {
+    setSyncingInbox(true);
+    try {
+      const res = await api.admin.syncGmailReplies();
+      showToast(res.detail || `Synced Gmail inbox (${res.processed || 0} replies processed).`);
+      await loadDashboard();
+    } catch (err) {
+      onError?.(err.message);
+    } finally {
+      setSyncingInbox(false);
     }
   }
 
@@ -691,7 +708,41 @@ export default function AdminDashboard({ onError }) {
                   Every email uses the customer&apos;s own registered PostgreSQL email address. Live vs simulated delivery is explicitly labeled.
                 </p>
               </div>
+              <button
+                type="button"
+                disabled={syncingInbox}
+                onClick={handleSyncGmailReplies}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-myntra-ink px-3 py-1.5 text-xs font-extrabold text-white hover:bg-myntra-ink/90 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncingInbox ? 'animate-spin' : ''}`} />
+                {syncingInbox ? 'Syncing Inbox...' : 'Sync Gmail RETURN Replies'}
+              </button>
             </div>
+
+            {returnConvs.length > 0 && (
+              <div className="rounded-xl border border-myntra-border bg-myntra-surface/60 p-3">
+                <p className="mb-2 text-[11px] font-extrabold uppercase tracking-wider text-myntra-ink">
+                  Two-Step Email Return Conversations ({returnConvs.length})
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {returnConvs.slice(0, 8).map((c) => (
+                    <span
+                      key={c.conversation_id}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-bold ${
+                        c.state === 'COMPLETED'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : c.state === 'AWAITING_REASON'
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-red-100 text-red-800'
+                      }`}
+                    >
+                      Order #{c.order_id} • {c.state}
+                      {c.return_id ? ` (Return #${c.return_id})` : ''}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
             {emails.length === 0 ? (
               <p className="py-8 text-center text-xs text-myntra-muted">
                 No automated emails logged yet. Place an order or update an order to SHIPPED!

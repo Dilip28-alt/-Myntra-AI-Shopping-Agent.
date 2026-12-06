@@ -219,7 +219,7 @@ CREATE TABLE IF NOT EXISTS email_notifications (
 
     CONSTRAINT ck_email_notifications_valid_event CHECK (
         event_type IN (
-            'ORDER_CONFIRMATION', 'SHIPPING_UPDATE', 'DELIVERY_UPDATE',
+            'ORDER_CONFIRMATION', 'ORDER_CANCELLED', 'SHIPPING_UPDATE', 'DELIVERY_UPDATE',
             'RETURN_REASON_PROMPT', 'RETURN_CONFIRMATION', 'RETURN_REJECTED', 'SUPPORT_HANDOFF'
         )
     ),
@@ -311,3 +311,41 @@ CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id ON chat_messages (sessio
 CREATE INDEX IF NOT EXISTS idx_chat_messages_customer_id ON chat_messages (customer_id);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_ticket_id ON chat_messages (ticket_id);
 CREATE INDEX IF NOT EXISTS idx_chat_messages_created_at ON chat_messages (created_at);
+
+-- 17. INBOUND EMAIL EVENTS (Phase 4: Duplicate webhook / IMAP event protection)
+CREATE TABLE IF NOT EXISTS inbound_email_events (
+    event_id          SERIAL PRIMARY KEY,
+    provider_event_id VARCHAR(160) NOT NULL UNIQUE,
+    source            VARCHAR(20)  NOT NULL DEFAULT 'webhook',
+    sender_email      VARCHAR(255) NOT NULL,
+    to_address        VARCHAR(255),
+    subject           VARCHAR(500) NOT NULL,
+    body              TEXT         NOT NULL,
+    correlation_tag   VARCHAR(80),
+    order_id          INTEGER      REFERENCES orders (order_id) ON DELETE SET NULL,
+    processing_status VARCHAR(30)  NOT NULL DEFAULT 'PROCESSED',
+    received_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbound_email_events_sender ON inbound_email_events (sender_email);
+CREATE INDEX IF NOT EXISTS idx_inbound_email_events_order_id ON inbound_email_events (order_id);
+
+-- 18. EMAIL RETURN CONVERSATIONS (Phase 4: Two-step RETURN -> ask reason -> confirm state machine)
+CREATE TABLE IF NOT EXISTS email_return_conversations (
+    conversation_id SERIAL PRIMARY KEY,
+    customer_id     INTEGER     NOT NULL REFERENCES customers (customer_id) ON DELETE CASCADE,
+    order_id        INTEGER     NOT NULL REFERENCES orders (order_id) ON DELETE CASCADE,
+    correlation_tag VARCHAR(80) NOT NULL,
+    state           VARCHAR(30) NOT NULL DEFAULT 'AWAITING_REASON',
+    return_id       INTEGER     REFERENCES returns (return_id) ON DELETE SET NULL,
+    expires_at      TIMESTAMPTZ NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT ck_email_return_conv_valid_state CHECK (
+        state IN ('AWAITING_REASON', 'COMPLETED', 'REJECTED', 'EXPIRED')
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_return_conv_customer_order ON email_return_conversations (customer_id, order_id);
+CREATE INDEX IF NOT EXISTS idx_email_return_conv_state ON email_return_conversations (state);

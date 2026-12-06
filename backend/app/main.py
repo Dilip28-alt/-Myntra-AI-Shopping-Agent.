@@ -7,6 +7,7 @@ Run locally with:
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
 
 from fastapi import FastAPI, Request
@@ -24,7 +25,21 @@ from backend.app.api.notifications import router as notifications_router
 from backend.app.api.orders import router as orders_router
 from backend.app.api.products import router as products_router
 from backend.app.database import check_database_connection
+from backend.app.services.imap_reply_watcher import (
+    start_imap_watcher_if_configured,
+    stop_imap_watcher,
+)
 from backend.app.utils.exceptions import ShoppingAppError
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    start_imap_watcher_if_configured()
+    try:
+        yield
+    finally:
+        stop_imap_watcher()
+
 
 app = FastAPI(
     title="Myntra AI Shopping Agent API",
@@ -33,6 +48,7 @@ app = FastAPI(
         "MCP server, email automation, and admin monitoring backed by PostgreSQL."
     ),
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 

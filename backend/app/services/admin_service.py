@@ -508,18 +508,30 @@ def admin_update_order_status(db: Session, *, order_id: int, new_status: str) ->
     db.commit()
     db.refresh(order)
 
-    # Phase 3: Only send shipping/delivery email on an actual transition into SHIPPED/DELIVERED,
+    # Phase 3 & 4: Only send shipping/delivery/cancellation email on an actual transition,
     # isolated after commit so an email failure never breaks admin order management.
-    if previous_status != norm and norm in ("SHIPPED", "DELIVERED") and order.customer is not None:
-        try:
-            send_shipping_update_email(db, order=order, customer=order.customer)
-        except Exception:
-            logger.exception(
-                "Order #%s status updated to %s, but shipping/delivery email failed.",
-                order.order_id,
-                norm,
-            )
-            db.rollback()
+    if previous_status != norm and order.customer is not None:
+        if norm in ("SHIPPED", "DELIVERED"):
+            try:
+                send_shipping_update_email(db, order=order, customer=order.customer)
+            except Exception:
+                logger.exception(
+                    "Order #%s status updated to %s, but shipping/delivery email failed.",
+                    order.order_id,
+                    norm,
+                )
+                db.rollback()
+        elif norm == "CANCELLED":
+            try:
+                from backend.app.services.email_service import send_order_cancelled_email
+
+                send_order_cancelled_email(db, order=order, customer=order.customer)
+            except Exception:
+                logger.exception(
+                    "Order #%s status updated to CANCELLED, but cancellation email failed.",
+                    order.order_id,
+                )
+                db.rollback()
 
     return AdminOrderOut(
         order_id=order.order_id,

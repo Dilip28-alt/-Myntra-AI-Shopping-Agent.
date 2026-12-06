@@ -1,53 +1,95 @@
 """
-Phase 3 Multi-Customer Outbound Email Delivery & Inbound Return Service.
+Phase 3 & Phase 4 Multi-Customer Outbound & Two-Step Inbound Email Return Service.
 
 Key Guarantees:
 1. NEVER hardcodes any customer email address — every email is sent strictly to the
    registered `customer.email` fetched from PostgreSQL for that customer/order.
-2. Supports three clean providers via `EMAIL_MODE` in `.env`:
-   - `EMAIL_MODE=resend`: Real HTML + text delivery via Resend REST API (`httpx`).
-   - `EMAIL_MODE=smtp`: Real TLS multipart HTML + text delivery via SMTP (e.g. Gmail SMTP).
-   - `EMAIL_MODE=log` (default): Offline audit logging with `is_simulated=True` and
-     `delivery_status='LOGGED'` — NEVER falsely claims real delivery (`SENT`).
-3. Duplicate Prevention (`idempotency_key`): Prevents sending duplicate order confirmation,
-   shipping update, or delivery update emails for the same order.
-4. Safe Retry (`retry_email_notification_service`): Allows authenticated admins to retry
-   `FAILED` (or `LOGGED`) notifications without creating duplicate rows or re-sending
-   already-`SENT` emails.
+2. Outbound providers (`EMAIL_MODE=resend | smtp | log`):
+   - `resend`: Real HTML + text delivery via Resend REST API (`httpx`).
+   - `smtp`: Real TLS multipart HTML + text delivery via SMTP (e.g. Gmail SMTP).
+   - `log` (default in tests): Offline audit logging (`is_simulated=True`).
+3. Automated Outbound Events:
+   - `ORDER_CONFIRMATION` (when order is placed)
+   - `ORDER_CANCELLED` (when order is cancelled by customer or admin)
+   - `SHIPPING_UPDATE` / `DELIVERY_UPDATE` (on actual transition to SHIPPED / DELIVERED)
+   - `RETURN_REASON_PROMPT` (Step 1 of email return: asks customer for their return reason)
+   - `RETURN_CONFIRMATION` / `RETURN_REJECTED` (Step 2 of email return or chat return)
+4. Two-Step Inbound `RETURN` Reply Workflow (Requirement C.2):
+   - Verified HMAC-SHA256 webhook signature (`POST /api/emails/inbound-webhook`) AND
+     live Gmail IMAP reply sync (`imap_reply_watcher.py`).
+   - `inbound_email_events` prevents duplicate webhook/IMAP processing.
+   - Cryptographic order correlation tag (`MYN-<order_id>-<sig>`) + sender email match +
+     backend ownership check (never trusts sender email alone!).
+   - Step 1: Customer replies `RETURN` -> verify delivered & <=15 days -> create
+     `AWAITING_REASON` conversation -> email customer asking for their return reason.
+   - Step 2: Customer replies with reason -> re-validate -> create `ReturnRequest` ->
+     mark `COMPLETED` -> email Return Confirmation!
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import re
+import secrets
 import smtplib
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from email.utils import make_msgid
+from email.utils import make_msgid, parseaddr
 from typing import Any
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from backend.app.config import get_settings
-from backend.app.models import Customer, EmailNotification, Order, ReturnRequest
+from backend.app.models import (
+    Customer,
+    EmailNotification,
+    EmailReturnConversation,
+    InboundEmailEvent,
+    Order,
+    OrderItem,
+    ReturnRequest,
+)
 from backend.app.utils.email_templates import (
+    build_order_correlation_tag,
+    extract_correlation_tag,
+    render_order_cancelled_email,
     render_order_confirmation_email,
     render_return_confirmation_email,
     render_return_reason_prompt_email,
     render_return_rejected_email,
     render_shipping_or_delivery_email,
+    verify_order_correlation_tag,
 )
-from backend.app.utils.exceptions import NotFoundError, ShoppingAppError, ValidationError
+from backend.app.utils.exceptions import (
+    AccessDeniedError,
+    AuthenticationError,
+    NotFoundError,
+    ShoppingAppError,
+    ValidationError,
+)
 
 logger = logging.getLogger(__name__)
 
 ORDER_ID_PATTERN = re.compile(r"order\s*(?:id|no\.?|number|#)?\s*[:#-]?\s*(\d+)", re.IGNORECASE)
+RETURN_INTENT_ONLY_PATTERN = re.compile(
+    r"^\s*(?:please\s+)?(?:start\s+(?:a\s+)?)?return(?:\s+(?:my\s+|this\s+)?order(?:\s*#?\d+)?)?[.!\s]*$",
+    re.IGNORECASE,
+)
+RETURN_KEYWORD_PATTERN = re.compile(r"\breturn\b", re.IGNORECASE)
+QUOTED_REPLY_SPLIT_PATTERNS = (
+    re.compile(r"\r?\n\s*On\s+.+?wrote:\s*", re.IGNORECASE | re.DOTALL),
+    re.compile(r"\r?\n\s*-{2,}\s*Original Message\s*-{2,}", re.IGNORECASE),
+    re.compile(r"\r?\n\s*From:\s+.+", re.IGNORECASE),
+)
 RESEND_API_ENDPOINT = "https://api.resend.com/emails"
+RETURN_CONVERSATION_EXPIRY_HOURS = 48
 
 
 class EmailNotificationOut(BaseModel):
@@ -77,16 +119,44 @@ class EmailNotificationOut(BaseModel):
 class InboundReturnEmailRequest(BaseModel):
     sender_email: str = Field(..., min_length=5, max_length=255)
     subject: str = Field(..., min_length=3, max_length=255)
-    body: str = Field(..., min_length=5, max_length=2000)
+    body: str = Field(..., min_length=1, max_length=4000)
+
+
+class InboundWebhookPayload(BaseModel):
+    event_id: str | None = Field(default=None, max_length=160)
+    message_id: str | None = Field(default=None, max_length=160)
+    sender_email: str | None = Field(default=None, max_length=255)
+    from_email: str | None = Field(default=None, alias="from", max_length=255)
+    to_address: str | None = Field(default=None, alias="to", max_length=255)
+    subject: str = Field(..., min_length=1, max_length=500)
+    body: str | None = Field(default=None, max_length=8000)
+    text: str | None = Field(default=None, max_length=8000)
+
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class InboundReturnEmailResult(BaseModel):
     accepted: bool
     order_id: int | None = None
     return_id: int | None = None
+    conversation_id: int | None = None
     status: str
     message: str
     reply_notification: EmailNotificationOut | None = None
+
+
+class EmailReturnConversationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    conversation_id: int
+    customer_id: int
+    order_id: int
+    correlation_tag: str
+    state: str
+    return_id: int | None = None
+    expires_at: datetime
+    created_at: datetime
+    updated_at: datetime
 
 
 @dataclass(frozen=True)
@@ -97,6 +167,44 @@ class DeliveryAttemptResult:
     provider_message_id: str | None = None
     error_message: str | None = None
     sent_at: datetime | None = None
+
+
+def strip_quoted_reply_text(raw_body: str) -> str:
+    """
+    Extract ONLY the customer's fresh reply text, stripping Gmail/Outlook quoted
+    history (`On ... wrote:`, `> quoted lines`, signatures).
+    """
+    text = (raw_body or "").replace("\r\n", "\n")
+    for pattern in QUOTED_REPLY_SPLIT_PATTERNS:
+        text = pattern.split(text, maxsplit=1)[0]
+    fresh_lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith(">")
+    ]
+    return "\n".join(fresh_lines).strip()
+
+
+def verify_inbound_webhook_signature(raw_body: bytes, signature_header: str | None) -> None:
+    """
+    Verify HMAC-SHA256 webhook signature using `INBOUND_EMAIL_WEBHOOK_SECRET`.
+    Rejects missing, unconfigured, or tampered signatures with HTTP 401.
+    """
+    secret = get_settings().inbound_email_webhook_secret
+    if not secret:
+        raise AuthenticationError(
+            "Inbound email webhook secret is not configured on the server (set INBOUND_EMAIL_WEBHOOK_SECRET)."
+        )
+    if not signature_header or not signature_header.strip():
+        raise AuthenticationError("Missing inbound webhook signature header.")
+
+    provided = signature_header.strip()
+    if provided.lower().startswith("sha256="):
+        provided = provided[7:].strip()
+
+    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(provided.lower(), expected.lower()):
+        raise AuthenticationError("Invalid inbound webhook signature.")
 
 
 def _deliver_via_resend(
@@ -189,7 +297,6 @@ def _deliver_via_smtp(
 
     msg = EmailMessage()
     sender_header = settings.email_from or settings.smtp_from_email or settings.smtp_user
-    # Gmail SMTP rejects From headers whose domain doesn't match the authenticated account
     if settings.smtp_user and "local" in sender_header.lower():
         sender_header = f"Myntra AI Shopping <{settings.smtp_user}>"
 
@@ -264,7 +371,6 @@ def _dispatch_email(
             correlation_tag=correlation_tag,
         )
 
-    # Default offline dev/test mode: clearly flagged as simulated (`is_simulated=True`)
     return DeliveryAttemptResult(
         provider="log",
         delivery_status="LOGGED",
@@ -290,15 +396,11 @@ def record_and_send_email(
     idempotency_key: str | None = None,
     commit: bool = True,
 ) -> EmailNotificationOut:
-    """
-    Create a durable audit record, prevent duplicate sends via `idempotency_key`,
-    attempt real or logged delivery, and persist the exact outcome.
-    """
+    """Create a durable audit record, prevent duplicate sends, attempt delivery, and persist outcome."""
     clean_recipient = recipient_email.strip()
     if not clean_recipient or "@" not in clean_recipient:
         raise ValidationError(f"Invalid recipient email address: '{recipient_email}'.")
 
-    # Duplicate prevention: if an idempotency_key was already recorded, return it without re-sending!
     if idempotency_key:
         existing = db.scalar(
             select(EmailNotification).where(EmailNotification.idempotency_key == idempotency_key)
@@ -344,7 +446,6 @@ def record_and_send_email(
                 return EmailNotificationOut.model_validate(existing)
         raise
 
-    # Attempt outbound delivery
     attempt = _dispatch_email(
         recipient=clean_recipient,
         subject=subject,
@@ -369,10 +470,7 @@ def record_and_send_email(
 
 
 def retry_email_notification_service(db: Session, *, notification_id: int) -> EmailNotificationOut:
-    """
-    Safely retry a FAILED (or previously simulated LOGGED) email notification.
-    Never re-sends an email that already succeeded (`delivery_status == 'SENT'`).
-    """
+    """Safely retry a FAILED (or simulated LOGGED) email notification without duplicating SENT emails."""
     notif = db.get(EmailNotification, notification_id)
     if notif is None:
         raise NotFoundError(f"Email notification #{notification_id} was not found.")
@@ -418,6 +516,24 @@ def send_order_confirmation_email(db: Session, order: Order, customer: Customer)
         reply_to_address=rendered.reply_to,
         correlation_tag=rendered.correlation_tag,
         idempotency_key=f"order_confirmation:{order.order_id}",
+        commit=True,
+    )
+
+
+def send_order_cancelled_email(db: Session, order: Order, customer: Customer) -> EmailNotificationOut:
+    """Send automated Order Cancellation email strictly to the order owner's registered email."""
+    rendered = render_order_cancelled_email(order, customer)
+    return record_and_send_email(
+        db,
+        customer_id=customer.customer_id,
+        recipient_email=customer.email,
+        event_type="ORDER_CANCELLED",
+        subject=rendered.subject,
+        body=rendered.text_body,
+        html_body=rendered.html_body,
+        order_id=order.order_id,
+        correlation_tag=rendered.correlation_tag,
+        idempotency_key=f"order_cancelled:{order.order_id}",
         commit=True,
     )
 
@@ -519,6 +635,401 @@ def list_customer_notifications(db: Session, customer_id: int) -> list[EmailNoti
     return [EmailNotificationOut.model_validate(r) for r in rows]
 
 
+def list_admin_return_conversations(db: Session, *, limit: int = 50) -> list[EmailReturnConversationOut]:
+    """List recent two-step email return conversations for admin visibility."""
+    rows = db.scalars(
+        select(EmailReturnConversation)
+        .order_by(EmailReturnConversation.updated_at.desc(), EmailReturnConversation.conversation_id.desc())
+        .limit(limit)
+    ).all()
+    return [EmailReturnConversationOut.model_validate(r) for r in rows]
+
+
+def _load_order_with_relations(db: Session, order_id: int) -> Order | None:
+    return db.scalar(
+        select(Order)
+        .options(
+            selectinload(Order.items).selectinload(OrderItem.product),
+            selectinload(Order.return_request),
+        )
+        .where(Order.order_id == order_id)
+    )
+
+
+def process_two_step_inbound_email(
+    db: Session,
+    *,
+    provider_event_id: str,
+    sender_email: str,
+    subject: str,
+    body: str,
+    to_address: str | None = None,
+    source: str = "webhook",
+    require_signed_tag: bool = True,
+) -> InboundReturnEmailResult:
+    """
+    Phase 4 Two-Step Inbound Email Return Workflow (Requirement C.2):
+
+    Step 1: Customer replies `RETURN` to their order/delivery email:
+      - Verifies duplicate event protection (`inbound_email_events.provider_event_id`).
+      - Verifies customer account (`customers.email`) AND signed correlation tag
+        `MYN-<order_id>-<hmac>` bound to `(order_id, customer_id)`.
+      - Validates order ownership, DELIVERED status, 15-day return window, and no duplicate return.
+      - If eligible: creates `EmailReturnConversation(state='AWAITING_REASON')` and sends
+        the exact email asking the customer to reply with their return reason.
+      - If ineligible: sends polite policy explanation email (`RETURN_REJECTED`).
+
+    Step 2: Customer replies to that email with their reason:
+      - Correlates to the active `AWAITING_REASON` conversation.
+      - Re-validates ownership, 15-day rule, and duplicate return protection.
+      - Creates the `ReturnRequest` in PostgreSQL, marks conversation `COMPLETED`,
+        and sends the automated `RETURN_CONFIRMATION` email!
+    """
+    from backend.app.services.order_service import evaluate_return_eligibility, start_return_service
+
+    clean_event_id = (provider_event_id or "").strip() or f"evt-{secrets.token_hex(12)}"
+    _, parsed_addr = parseaddr(sender_email or "")
+    clean_email = (parsed_addr or sender_email or "").strip().lower()
+    fresh_reply = strip_quoted_reply_text(body)
+
+    # 1. Duplicate webhook / IMAP event protection
+    existing_evt = db.scalar(
+        select(InboundEmailEvent).where(InboundEmailEvent.provider_event_id == clean_event_id)
+    )
+    if existing_evt is not None:
+        return InboundReturnEmailResult(
+            accepted=False,
+            order_id=existing_evt.order_id,
+            status="DUPLICATE",
+            message=f"Inbound email event '{clean_event_id}' was already processed.",
+        )
+
+    event_row = InboundEmailEvent(
+        provider_event_id=clean_event_id,
+        source=source,
+        sender_email=clean_email or "unknown",
+        to_address=to_address,
+        subject=(subject or "")[:500],
+        body=body or "",
+        processing_status="PROCESSING",
+    )
+    db.add(event_row)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        return InboundReturnEmailResult(
+            accepted=False,
+            status="DUPLICATE",
+            message=f"Inbound email event '{clean_event_id}' was already processed.",
+        )
+
+    def _finish_event(status: str, *, order_id: int | None = None, tag: str | None = None) -> None:
+        event_row.processing_status = status
+        if order_id is not None:
+            event_row.order_id = order_id
+        if tag is not None:
+            event_row.correlation_tag = tag
+        db.commit()
+
+    # 2. Authenticate customer strictly from PostgreSQL `customers.email`
+    customer = db.scalar(select(Customer).where(func.lower(Customer.email) == clean_email))
+    if customer is None:
+        _finish_event("IGNORED")
+        return InboundReturnEmailResult(
+            accepted=False,
+            status="IGNORED",
+            message=f"No registered customer account matches email '{clean_email}'.",
+        )
+
+    # 3. Extract & cryptographically verify signed correlation tag (`MYN-<order_id>-<sig>`)
+    combined_header_body = f"{to_address or ''}\n{subject or ''}\n{body or ''}"
+    extracted_tag = extract_correlation_tag(combined_header_body)
+    order_id: int | None = None
+    verified_tag: str | None = None
+
+    if extracted_tag is not None:
+        tag_order_id, raw_tag = extracted_tag
+        if not verify_order_correlation_tag(raw_tag, tag_order_id, customer.customer_id):
+            # Cross-customer or forged correlation tag -> reject immediately without leaking info!
+            _finish_event("REJECTED", tag=raw_tag)
+            rendered = render_return_rejected_email(
+                customer=customer,
+                order_id=tag_order_id,
+                reason_message="You do not have permission to request a return for this order reference.",
+            )
+            reply_notif = record_and_send_email(
+                db,
+                customer_id=customer.customer_id,
+                recipient_email=customer.email,
+                event_type="RETURN_REJECTED",
+                subject=rendered.subject,
+                body=rendered.text_body,
+                html_body=rendered.html_body,
+                order_id=None,
+                commit=True,
+            )
+            return InboundReturnEmailResult(
+                accepted=False,
+                order_id=tag_order_id,
+                status="REJECTED",
+                message="Invalid or unauthorized order correlation reference.",
+                reply_notification=reply_notif,
+            )
+        order_id = tag_order_id
+        verified_tag = raw_tag
+    else:
+        # No signed tag in email -> check Order # pattern or active AWAITING_REASON conversation
+        id_match = ORDER_ID_PATTERN.search(f"{subject}\n{body}")
+        if id_match:
+            candidate_order_id = int(id_match.group(1))
+            if require_signed_tag:
+                # Strict webhook mode: allow unsigned fallback ONLY if an active AWAITING_REASON
+                # conversation already exists for this verified (customer_id, order_id)
+                active_conv = db.scalar(
+                    select(EmailReturnConversation)
+                    .where(
+                        EmailReturnConversation.customer_id == customer.customer_id,
+                        EmailReturnConversation.order_id == candidate_order_id,
+                        EmailReturnConversation.state == "AWAITING_REASON",
+                    )
+                    .limit(1)
+                )
+                if active_conv is None:
+                    _finish_event("REJECTED")
+                    return InboundReturnEmailResult(
+                        accepted=False,
+                        order_id=candidate_order_id,
+                        status="REJECTED",
+                        message="Missing verified order correlation reference ([Ref: MYN-...]). Please reply directly to your order email.",
+                    )
+                order_id = candidate_order_id
+                verified_tag = active_conv.correlation_tag
+            else:
+                order_id = candidate_order_id
+                verified_tag = build_order_correlation_tag(candidate_order_id, customer.customer_id)
+        else:
+            # Check if customer has a single active AWAITING_REASON conversation
+            active_convs = db.scalars(
+                select(EmailReturnConversation)
+                .where(
+                    EmailReturnConversation.customer_id == customer.customer_id,
+                    EmailReturnConversation.state == "AWAITING_REASON",
+                )
+                .order_by(EmailReturnConversation.updated_at.desc())
+                .limit(2)
+            ).all()
+            if len(active_convs) == 1:
+                order_id = active_convs[0].order_id
+                verified_tag = active_convs[0].correlation_tag
+
+    if order_id is None:
+        _finish_event("IGNORED")
+        return InboundReturnEmailResult(
+            accepted=False,
+            status="IGNORED",
+            message="Could not identify an order reference in this email.",
+        )
+
+    order = _load_order_with_relations(db, order_id)
+    if order is None:
+        _finish_event("REJECTED", tag=verified_tag)
+        return InboundReturnEmailResult(
+            accepted=False,
+            order_id=order_id,
+            status="REJECTED",
+            message=f"Order #{order_id} was not found.",
+        )
+
+    # Strict backend ownership enforcement
+    if order.customer_id != customer.customer_id:
+        _finish_event("REJECTED", tag=verified_tag)
+        rendered = render_return_rejected_email(
+            customer=customer,
+            order_id=order_id,
+            reason_message="You do not have permission to request a return for this order.",
+        )
+        reply_notif = record_and_send_email(
+            db,
+            customer_id=customer.customer_id,
+            recipient_email=customer.email,
+            event_type="RETURN_REJECTED",
+            subject=rendered.subject,
+            body=rendered.text_body,
+            html_body=rendered.html_body,
+            order_id=None,
+            commit=True,
+        )
+        return InboundReturnEmailResult(
+            accepted=False,
+            order_id=order_id,
+            status="REJECTED",
+            message="You do not have permission to request a return for this order.",
+            reply_notification=reply_notif,
+        )
+
+    now = datetime.now(timezone.utc)
+    active_conv = db.scalar(
+        select(EmailReturnConversation)
+        .where(
+            EmailReturnConversation.customer_id == customer.customer_id,
+            EmailReturnConversation.order_id == order.order_id,
+            EmailReturnConversation.state == "AWAITING_REASON",
+        )
+        .order_by(EmailReturnConversation.conversation_id.desc())
+        .limit(1)
+    )
+    if active_conv is not None:
+        exp = active_conv.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if now > exp:
+            active_conv.state = "EXPIRED"
+            db.flush()
+            active_conv = None
+
+    # ==========================================================================
+    # STEP 2: Customer already received the reason prompt and replied with reason
+    # ==========================================================================
+    if active_conv is not None:
+        if RETURN_INTENT_ONLY_PATTERN.match(fresh_reply) or len(fresh_reply) < 5:
+            # Customer replied "RETURN" again or blank text -> gently re-prompt for reason
+            _finish_event("AWAITING_REASON", order_id=order.order_id, tag=verified_tag)
+            prompt_notif = send_return_reason_prompt_email(db, order=order, customer=customer)
+            return InboundReturnEmailResult(
+                accepted=True,
+                order_id=order.order_id,
+                conversation_id=active_conv.conversation_id,
+                status="AWAITING_REASON",
+                message=f"Still awaiting return reason for Order #{order.order_id}. Reminder email sent.",
+                reply_notification=prompt_notif,
+            )
+
+        try:
+            ret = start_return_service(
+                db,
+                customer_id=customer.customer_id,
+                order_id=order.order_id,
+                reason=fresh_reply[:1000],
+            )
+            active_conv.state = "COMPLETED"
+            active_conv.return_id = ret.return_id
+            active_conv.updated_at = datetime.now(timezone.utc)
+            _finish_event("RETURN_CREATED", order_id=order.order_id, tag=verified_tag)
+
+            conf_notif = db.scalar(
+                select(EmailNotification)
+                .where(
+                    EmailNotification.customer_id == customer.customer_id,
+                    EmailNotification.order_id == order.order_id,
+                    EmailNotification.event_type == "RETURN_CONFIRMATION",
+                )
+                .order_by(EmailNotification.notification_id.desc())
+                .limit(1)
+            )
+            return InboundReturnEmailResult(
+                accepted=True,
+                order_id=order.order_id,
+                return_id=ret.return_id,
+                conversation_id=active_conv.conversation_id,
+                status="RETURN_CREATED",
+                message=f"Return request #{ret.return_id} confirmed for Order #{order.order_id}.",
+                reply_notification=EmailNotificationOut.model_validate(conf_notif) if conf_notif else None,
+            )
+        except ShoppingAppError as exc:
+            active_conv.state = "REJECTED"
+            active_conv.updated_at = datetime.now(timezone.utc)
+            _finish_event("REJECTED", order_id=order.order_id, tag=verified_tag)
+            rendered = render_return_rejected_email(
+                customer=customer,
+                order_id=order.order_id,
+                reason_message=exc.message,
+            )
+            rej_notif = record_and_send_email(
+                db,
+                customer_id=customer.customer_id,
+                recipient_email=customer.email,
+                event_type="RETURN_REJECTED",
+                subject=rendered.subject,
+                body=rendered.text_body,
+                html_body=rendered.html_body,
+                order_id=order.order_id,
+                commit=True,
+            )
+            return InboundReturnEmailResult(
+                accepted=False,
+                order_id=order.order_id,
+                conversation_id=active_conv.conversation_id,
+                status="REJECTED",
+                message=exc.message,
+                reply_notification=rej_notif,
+            )
+
+    # ==========================================================================
+    # STEP 1: Customer replied `RETURN` to their order/delivery email
+    # ==========================================================================
+    if not RETURN_KEYWORD_PATTERN.search(fresh_reply) and not RETURN_KEYWORD_PATTERN.search(subject or ""):
+        _finish_event("IGNORED", order_id=order.order_id, tag=verified_tag)
+        return InboundReturnEmailResult(
+            accepted=False,
+            order_id=order.order_id,
+            status="IGNORED",
+            message="Email did not contain a RETURN request.",
+        )
+
+    eligibility = evaluate_return_eligibility(order)
+    if not eligibility.eligible:
+        _finish_event("REJECTED", order_id=order.order_id, tag=verified_tag)
+        rendered = render_return_rejected_email(
+            customer=customer,
+            order_id=order.order_id,
+            reason_message=eligibility.reason,
+        )
+        rej_notif = record_and_send_email(
+            db,
+            customer_id=customer.customer_id,
+            recipient_email=customer.email,
+            event_type="RETURN_REJECTED",
+            subject=rendered.subject,
+            body=rendered.text_body,
+            html_body=rendered.html_body,
+            order_id=order.order_id,
+            commit=True,
+        )
+        return InboundReturnEmailResult(
+            accepted=False,
+            order_id=order.order_id,
+            status="REJECTED",
+            message=eligibility.reason,
+            reply_notification=rej_notif,
+        )
+
+    # Eligible! Create AWAITING_REASON conversation and email the customer asking for their reason!
+    conv = EmailReturnConversation(
+        customer_id=customer.customer_id,
+        order_id=order.order_id,
+        correlation_tag=verified_tag or build_order_correlation_tag(order.order_id, customer.customer_id),
+        state="AWAITING_REASON",
+        expires_at=now + timedelta(hours=RETURN_CONVERSATION_EXPIRY_HOURS),
+    )
+    db.add(conv)
+    db.flush()
+    _finish_event("AWAITING_REASON", order_id=order.order_id, tag=conv.correlation_tag)
+
+    prompt_notif = send_return_reason_prompt_email(db, order=order, customer=customer)
+    return InboundReturnEmailResult(
+        accepted=True,
+        order_id=order.order_id,
+        conversation_id=conv.conversation_id,
+        status="AWAITING_REASON",
+        message=(
+            f"Return request initiated for Order #{order.order_id}. "
+            f"Sent email to {customer.email} asking for the return reason."
+        ),
+        reply_notification=prompt_notif,
+    )
+
+
 def process_inbound_return_email(
     db: Session,
     *,
@@ -527,24 +1038,54 @@ def process_inbound_return_email(
     body: str,
 ) -> InboundReturnEmailResult:
     """
-    Process an automated email-based return request (legacy single-step helper
-    preserved for Day 5 compatibility; Phase 4 adds the verified two-step webhook).
+    Process an automated email-based return request via `/api/emails/inbound-return`:
+    - If customer replies simply `RETURN` (or has an active `AWAITING_REASON` thread),
+      executes the full Phase 4 two-step email workflow (ask for reason -> confirm).
+    - If body already provides a full return reason directly (legacy Day 5 single-step
+      format), creates the return and sends Return Confirmation.
     """
     from backend.app.services.order_service import start_return_service
 
-    clean_email = sender_email.strip().lower()
+    _, parsed_addr = parseaddr(sender_email or "")
+    clean_email = (parsed_addr or sender_email or "").strip().lower()
     customer = db.scalar(select(Customer).where(func.lower(Customer.email) == clean_email))
     if customer is None:
         raise NotFoundError(f"No registered customer account matches email '{sender_email}'.")
 
     match = ORDER_ID_PATTERN.search(f"{subject}\n{body}")
-    if not match:
+    extracted_tag = extract_correlation_tag(f"{subject}\n{body}")
+    order_id = extracted_tag[0] if extracted_tag else (int(match.group(1)) if match else None)
+    if order_id is None:
         raise ValidationError(
             "Could not find an order number in the email. Please include e.g. 'Order #12' in the subject or body."
         )
-    order_id = int(match.group(1))
-    reason = body.strip()
 
+    fresh_reply = strip_quoted_reply_text(body)
+    has_active_conv = (
+        db.scalar(
+            select(EmailReturnConversation)
+            .where(
+                EmailReturnConversation.customer_id == customer.customer_id,
+                EmailReturnConversation.order_id == order_id,
+                EmailReturnConversation.state == "AWAITING_REASON",
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+    if has_active_conv or RETURN_INTENT_ONLY_PATTERN.match(fresh_reply):
+        return process_two_step_inbound_email(
+            db,
+            provider_event_id=f"manual-{secrets.token_hex(10)}",
+            sender_email=clean_email,
+            subject=subject,
+            body=body,
+            source="webhook",
+            require_signed_tag=False,
+        )
+
+    reason = fresh_reply or body.strip()
     try:
         ret = start_return_service(
             db,

@@ -251,6 +251,61 @@ def render_order_confirmation_email(order: Order, customer: Customer) -> Rendere
     )
 
 
+def render_order_cancelled_email(order: Order, customer: Customer) -> RenderedEmail:
+    """Render responsive Order Cancellation email when a customer or admin cancels an order."""
+    tag = build_order_correlation_tag(order.order_id, customer.customer_id)
+    cancelled_at = _format_dt(datetime.now(timezone.utc))
+    item_lines = [
+        f"  - {(item.product.brand + ' ') if item.product else ''}"
+        f"{item.product.name if item.product else f'Product #{item.product_id}'} "
+        f"(Size {item.size} x {item.quantity}) — {_format_inr(Decimal(item.price) * item.quantity)}"
+        for item in order.items
+    ]
+    items_html = "".join(
+        f"<li style='margin-bottom:4px;font-size:13px;color:#535766;'>{html.escape(line.strip('- '))}</li>"
+        for line in item_lines
+    )
+
+    subject = f"Myntra AI Order Cancelled — Order #{order.order_id} [Ref: {tag}]"
+    text_body = (
+        f"Hi {customer.name},\n\n"
+        f"Your Myntra order #{order.order_id} has been cancelled as requested.\n\n"
+        f"Cancellation Details:\n"
+        f"  Order ID: #{order.order_id}\n"
+        f"  Order Status: CANCELLED\n"
+        f"  Cancelled On: {cancelled_at}\n"
+        f"  Order Total: {_format_inr(order.total)}\n\n"
+        + ("Cancelled Items:\n" + "\n".join(item_lines) + "\n\n" if item_lines else "")
+        + f"Any prepaid amount will be refunded to your original payment method within 3-5 business days.\n\n"
+        f"— Myntra AI Shopping Assistant"
+    )
+    body_html = f"""
+      <h1 style="margin:0 0 8px;font-size:20px;color:#282c3f;">Order #{order.order_id} Cancelled</h1>
+      <p style="margin:0 0 16px;font-size:14px;color:#535766;line-height:1.5;">
+        Hi {html.escape(customer.name)}, your Myntra order <strong>#{order.order_id}</strong>
+        ({ _format_inr(order.total) }) has been cancelled on <strong>{html.escape(cancelled_at)}</strong>.
+      </p>
+      {f'<ul style="padding-left:18px;margin:0 0 16px;">{items_html}</ul>' if items_html else ''}
+      <div style="background-color:#f5f5f6;border-radius:10px;padding:12px 14px;font-size:13px;color:#535766;">
+        If you already paid for this order, your refund of <strong>{_format_inr(order.total)}</strong> will be
+        processed automatically to your original payment method within 3–5 business days.
+      </div>
+    """
+    html_body = _wrap_html_layout(
+        title=subject,
+        preheader=f"Order #{order.order_id} has been cancelled",
+        badge="Order Cancelled",
+        body_html=body_html,
+        footer_note=f"Order #{order.order_id} • Ref: {tag}. We hope to serve you again soon!",
+    )
+    return RenderedEmail(
+        subject=subject,
+        text_body=text_body,
+        html_body=html_body,
+        correlation_tag=tag,
+    )
+
+
 def render_shipping_or_delivery_email(
     order: Order,
     customer: Customer,

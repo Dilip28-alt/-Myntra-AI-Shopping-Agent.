@@ -188,6 +188,8 @@ export const api = {
     getNotifications: () => request('/api/admin/notifications'),
     retryNotification: (notificationId) =>
       request(`/api/admin/notifications/${notificationId}/retry`, { method: 'POST' }),
+    syncGmailReplies: () => request('/api/admin/emails/sync-inbox', { method: 'POST' }),
+    getReturnConversations: () => request('/api/admin/emails/return-conversations'),
     getInvitations: () => request('/api/admin/invitations'),
     createInvitation: (payload) =>
       request('/api/admin/invitations', {

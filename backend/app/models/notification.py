@@ -1,14 +1,8 @@
 """
-SQLAlchemy ORM model for `email_notifications` (Day 5 + Phase 3 Upgrade).
-
-Stores a complete, production-grade audit log of every automated customer email:
-- Tracks real delivery provider (`resend` | `smtp` | `log`).
-- Clearly distinguishes live delivery (`is_simulated=False`) from dev log mode
-  (`is_simulated=True`).
-- Stores `provider_message_id`, `error_message`, `retry_count`, `sent_at`, and
-  `html_body` so failed deliveries can be audited and safely retried.
-- Enforces `idempotency_key` uniqueness to prevent duplicate order confirmation
-  or shipping emails for the same order.
+SQLAlchemy ORM models for Email Automation:
+1. `email_notifications` (Day 5 + Phase 3 + Phase 4 `ORDER_CANCELLED`)
+2. `inbound_email_events` (Phase 4: Duplicate webhook / IMAP event idempotency & audit log)
+3. `email_return_conversations` (Phase 4: Two-step RETURN -> ask reason -> confirm state machine)
 """
 
 from __future__ import annotations
@@ -32,6 +26,7 @@ from backend.app.database import Base
 
 VALID_EMAIL_EVENTS = (
     "ORDER_CONFIRMATION",
+    "ORDER_CANCELLED",
     "SHIPPING_UPDATE",
     "DELIVERY_UPDATE",
     "RETURN_REASON_PROMPT",
@@ -51,6 +46,13 @@ VALID_EMAIL_PROVIDERS = (
     "log",
     "smtp",
     "resend",
+)
+
+VALID_RETURN_CONV_STATES = (
+    "AWAITING_REASON",
+    "COMPLETED",
+    "REJECTED",
+    "EXPIRED",
 )
 
 
@@ -93,8 +95,9 @@ class EmailNotification(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "event_type IN ('ORDER_CONFIRMATION', 'SHIPPING_UPDATE', 'DELIVERY_UPDATE', "
-            "'RETURN_REASON_PROMPT', 'RETURN_CONFIRMATION', 'RETURN_REJECTED', 'SUPPORT_HANDOFF')",
+            "event_type IN ('ORDER_CONFIRMATION', 'ORDER_CANCELLED', 'SHIPPING_UPDATE', "
+            "'DELIVERY_UPDATE', 'RETURN_REASON_PROMPT', 'RETURN_CONFIRMATION', "
+            "'RETURN_REJECTED', 'SUPPORT_HANDOFF')",
             name="ck_email_notifications_valid_event",
         ),
         CheckConstraint(
@@ -117,3 +120,86 @@ class EmailNotification(Base):
             f"event_type={self.event_type!r}, provider={self.provider!r}, "
             f"status={self.delivery_status!r}, recipient={self.recipient_email!r})"
         )
+
+
+class InboundEmailEvent(Base):
+    """Audit & idempotency record for every processed inbound email (webhook or Gmail IMAP)."""
+
+    __tablename__ = "inbound_email_events"
+
+    event_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider_event_id: Mapped[str] = mapped_column(String(160), nullable=False, unique=True)
+    source: Mapped[str] = mapped_column(String(20), nullable=False, default="webhook")
+    sender_email: Mapped[str] = mapped_column(String(255), nullable=False)
+    to_address: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    subject: Mapped[str] = mapped_column(String(500), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    correlation_tag: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    order_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("orders.order_id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    processing_status: Mapped[str] = mapped_column(String(30), nullable=False, default="PROCESSED")
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        Index("idx_inbound_email_events_sender", "sender_email"),
+        Index("idx_inbound_email_events_order_id", "order_id"),
+    )
+
+
+class EmailReturnConversation(Base):
+    """
+    Two-step email return conversation state machine:
+    - Step 1: Customer replies `RETURN` -> verified & eligible -> `AWAITING_REASON`,
+      system emails customer asking for their return reason.
+    - Step 2: Customer replies with reason -> re-validated -> `ReturnRequest` created ->
+      `COMPLETED` + Return Confirmation email sent.
+    """
+
+    __tablename__ = "email_return_conversations"
+
+    conversation_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    customer_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("customers.customer_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    order_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("orders.order_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    correlation_tag: Mapped[str] = mapped_column(String(80), nullable=False)
+    state: Mapped[str] = mapped_column(String(30), nullable=False, default="AWAITING_REASON")
+    return_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("returns.return_id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('AWAITING_REASON', 'COMPLETED', 'REJECTED', 'EXPIRED')",
+            name="ck_email_return_conv_valid_state",
+        ),
+        Index("idx_email_return_conv_customer_order", "customer_id", "order_id"),
+        Index("idx_email_return_conv_state", "state"),
+    )

@@ -55,8 +55,11 @@ from backend.app.services.auth_service import (
 )
 from backend.app.services.email_service import (
     EmailNotificationOut,
+    EmailReturnConversationOut,
+    list_admin_return_conversations,
     retry_email_notification_service,
 )
+from backend.app.services.imap_reply_watcher import sync_gmail_inbound_replies
 
 admin_router = APIRouter(prefix="/api/admin", tags=["Admin Dashboard"])
 support_router = APIRouter(prefix="/api/support", tags=["Human Support Handoff"])
@@ -244,6 +247,25 @@ def admin_retry_notification_endpoint(
     db: Session = Depends(get_db),
 ) -> EmailNotificationOut:
     return retry_email_notification_service(db, notification_id=notification_id)
+
+
+@admin_router.post(
+    "/emails/sync-inbox",
+    dependencies=[Depends(require_admin_user)],
+    summary="Poll Gmail inbox via IMAP for customer RETURN email replies immediately",
+)
+def admin_sync_gmail_inbox_endpoint(db: Session = Depends(get_db)) -> dict:
+    return sync_gmail_inbound_replies(db)
+
+
+@admin_router.get(
+    "/emails/return-conversations",
+    response_model=list[EmailReturnConversationOut],
+    dependencies=[Depends(require_admin_user)],
+    summary="List active and completed two-step email return conversations",
+)
+def admin_return_conversations_endpoint(db: Session = Depends(get_db)) -> list[EmailReturnConversationOut]:
+    return list_admin_return_conversations(db)
 
 
 # ==============================================================================

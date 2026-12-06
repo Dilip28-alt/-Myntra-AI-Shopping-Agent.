@@ -33,19 +33,23 @@ def get_engine() -> Engine:
     especially helpful with hosted PostgreSQL services like Supabase.
     """
     settings = get_settings()
+    connect_args = {
+        "connect_timeout": 10,
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
+    }
+    # Compact warm pool: avoids repeated TLS handshakes to remote Supabase while
+    # staying well within Supavisor Transaction Mode (:6543, 200+ clients) limits.
     return create_engine(
         settings.database_url,
         pool_pre_ping=True,
-        pool_recycle=300,
-        pool_size=5,
-        max_overflow=10,
-        connect_args={
-            "connect_timeout": 10,
-            "keepalives": 1,
-            "keepalives_idle": 30,
-            "keepalives_interval": 10,
-            "keepalives_count": 5,
-        },
+        pool_recycle=120,
+        pool_size=2,
+        max_overflow=3,
+        pool_timeout=15,
+        connect_args=connect_args,
         future=True,
     )
 

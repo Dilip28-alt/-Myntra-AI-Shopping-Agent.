@@ -614,12 +614,28 @@ def cancel_order_service(db: Session, *, customer_id: int, order_id: int) -> Ord
 
         order.status = "CANCELLED"
         db.commit()
-        refreshed = get_order_by_id(db, order.order_id)
-        assert refreshed is not None
-        return _serialize_order(refreshed)
     except Exception:
         db.rollback()
         raise
+
+    refreshed = get_order_by_id(db, order.order_id)
+    assert refreshed is not None
+
+    # Phase 4: Send automated Order Cancellation email strictly AFTER commit
+    customer = get_customer_by_id(db, customer_id)
+    if customer is not None:
+        try:
+            from backend.app.services.email_service import send_order_cancelled_email
+
+            send_order_cancelled_email(db, order=refreshed, customer=customer)
+        except Exception:
+            logger.exception(
+                "Order #%s cancelled successfully, but cancellation email failed.",
+                refreshed.order_id,
+            )
+            db.rollback()
+
+    return _serialize_order(refreshed)
 
 
 def evaluate_return_eligibility(order: Order) -> ReturnEligibilityOut:
