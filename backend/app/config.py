@@ -67,6 +67,7 @@ class Settings:
     jwt_expire_minutes: int = 1440
     # Phase 3/4 Outbound & Inbound Email settings
     resend_api_key: str = ""
+    brevo_api_key: str = ""
     email_from: str = "Myntra AI Shopping <noreply@myntra-ai-demo.local>"
     email_reply_to_domain: str = ""
     app_base_url: str = "http://localhost:5173"
@@ -106,6 +107,7 @@ def get_settings() -> Settings:
         jwt_secret_key=jwt_secret,
         jwt_expire_minutes=int(os.getenv("JWT_EXPIRE_MINUTES", "1440")),
         resend_api_key=os.getenv("RESEND_API_KEY", "").strip(),
+        brevo_api_key=os.getenv("BREVO_API_KEY", "").strip(),
         email_from=os.getenv(
             "EMAIL_FROM",
             os.getenv("SMTP_FROM_EMAIL", "Myntra AI Shopping <noreply@myntra-ai-demo.local>"),

@@ -89,6 +89,11 @@ QUOTED_REPLY_SPLIT_PATTERNS = (
     re.compile(r"\r?\n\s*From:\s+.+", re.IGNORECASE),
 )
 RESEND_API_ENDPOINT = "https://api.resend.com/emails"
+BREVO_API_ENDPOINT = "https://api.brevo.com/v3/smtp/email"
+RESEND_DEFAULT_SANDBOX_FROM = "Myntra AI Shopping <onboarding@resend.dev>"
+_RESEND_UNVERIFIABLE_DOMAINS = frozenset(
+    {"gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "live.com", "icloud.com"}
+)
 RETURN_CONVERSATION_EXPIRY_HOURS = 48
 
 
@@ -207,6 +212,21 @@ def verify_inbound_webhook_signature(raw_body: bytes, signature_header: str | No
         raise AuthenticationError("Invalid inbound webhook signature.")
 
 
+def _resolve_resend_from_address(configured_from: str) -> tuple[str, str | None]:
+    """
+    Resend rejects unverified consumer/local sender domains (e.g. `@gmail.com` -> HTTP 403).
+    Automatically fall back to `onboarding@resend.dev` for those domains while returning
+    the original email so it can still be used as `reply_to`.
+    """
+    _, parsed_email = parseaddr(configured_from or "")
+    email_addr = parsed_email.strip().lower()
+    domain = email_addr.rsplit("@", 1)[-1] if "@" in email_addr else ""
+    if not email_addr or domain in _RESEND_UNVERIFIABLE_DOMAINS or domain.endswith(".local"):
+        fallback_reply_to = email_addr if (email_addr and not domain.endswith(".local")) else None
+        return RESEND_DEFAULT_SANDBOX_FROM, fallback_reply_to
+    return configured_from.strip(), None
+
+
 def _deliver_via_resend(
     *,
     recipient: str,
@@ -226,16 +246,20 @@ def _deliver_via_resend(
             error_message="RESEND_API_KEY is not configured in .env.",
         )
 
+    configured_from = settings.email_from or settings.smtp_from_email
+    from_header, fallback_reply_to = _resolve_resend_from_address(configured_from)
+    effective_reply_to = reply_to or fallback_reply_to
+
     payload: dict[str, Any] = {
-        "from": settings.email_from or settings.smtp_from_email,
+        "from": from_header,
         "to": [recipient],
         "subject": subject,
         "text": text_body,
     }
     if html_body:
         payload["html"] = html_body
-    if reply_to:
-        payload["reply_to"] = reply_to
+    if effective_reply_to:
+        payload["reply_to"] = effective_reply_to
     if correlation_tag:
         payload["headers"] = {"X-Myntra-Order-Ref": correlation_tag}
 
@@ -273,6 +297,94 @@ def _deliver_via_resend(
             delivery_status="FAILED",
             is_simulated=False,
             error_message=f"Resend exception: {exc}",
+        )
+
+
+def _deliver_via_brevo(
+    *,
+    recipient: str,
+    subject: str,
+    text_body: str,
+    html_body: str | None,
+    reply_to: str | None,
+    correlation_tag: str | None,
+) -> DeliveryAttemptResult:
+    """
+    Send a real email through the Brevo Transactional HTTPS API (port 443).
+    Works on Render Free Tier AND supports sending to ANY customer email address
+    using a single verified Gmail sender (no custom domain required).
+    """
+    settings = get_settings()
+    if not settings.brevo_api_key:
+        return DeliveryAttemptResult(
+            provider="brevo",
+            delivery_status="FAILED",
+            is_simulated=False,
+            error_message="BREVO_API_KEY is not configured.",
+        )
+
+    configured_from = settings.email_from or settings.smtp_user or settings.smtp_from_email
+    sender_name, sender_email = parseaddr(configured_from)
+    sender_email = (sender_email or settings.smtp_user or "").strip()
+    sender_name = (sender_name or "Myntra AI Shopping").strip()
+    if not sender_email or sender_email.lower().endswith(".local"):
+        return DeliveryAttemptResult(
+            provider="brevo",
+            delivery_status="FAILED",
+            is_simulated=False,
+            error_message="EMAIL_FROM (or SMTP_USER) must be a verified sender email in Brevo.",
+        )
+
+    payload: dict[str, Any] = {
+        "sender": {"name": sender_name, "email": sender_email},
+        "to": [{"email": recipient}],
+        "subject": subject,
+        "textContent": text_body,
+    }
+    if html_body:
+        payload["htmlContent"] = html_body
+    if reply_to:
+        _, reply_email = parseaddr(reply_to)
+        if reply_email:
+            payload["replyTo"] = {"email": reply_email}
+    if correlation_tag:
+        payload["headers"] = {"X-Myntra-Order-Ref": correlation_tag}
+
+    try:
+        response = httpx.post(
+            BREVO_API_ENDPOINT,
+            headers={
+                "api-key": settings.brevo_api_key,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            json=payload,
+            timeout=15.0,
+        )
+        if 200 <= response.status_code < 300:
+            data = response.json() if response.content else {}
+            return DeliveryAttemptResult(
+                provider="brevo",
+                delivery_status="SENT",
+                is_simulated=False,
+                provider_message_id=str(data.get("messageId") or ""),
+                sent_at=datetime.now(timezone.utc),
+            )
+        err_detail = response.text[:500]
+        logger.warning("Brevo delivery failed (%s) for %s: %s", response.status_code, recipient, err_detail)
+        return DeliveryAttemptResult(
+            provider="brevo",
+            delivery_status="FAILED",
+            is_simulated=False,
+            error_message=f"Brevo HTTP {response.status_code}: {err_detail}",
+        )
+    except Exception as exc:
+        logger.warning("Brevo network error for %s: %s", recipient, exc)
+        return DeliveryAttemptResult(
+            provider="brevo",
+            delivery_status="FAILED",
+            is_simulated=False,
+            error_message=f"Brevo exception: {exc}",
         )
 
 
@@ -354,6 +466,15 @@ def _dispatch_email(
 
     if mode == "resend":
         return _deliver_via_resend(
+            recipient=recipient,
+            subject=subject,
+            text_body=text_body,
+            html_body=html_body,
+            reply_to=reply_to,
+            correlation_tag=correlation_tag,
+        )
+    if mode == "brevo":
+        return _deliver_via_brevo(
             recipient=recipient,
             subject=subject,
             text_body=text_body,
