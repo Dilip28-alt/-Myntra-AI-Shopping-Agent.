@@ -127,8 +127,9 @@ export default function App() {
   // Live poll for human support agent replies whenever the customer has an active session
   useEffect(() => {
     if (!user || user.role !== 'CUSTOMER' || !sessionId) return;
-    const intervalMs = activeTicket && activeTicket.status !== 'RESOLVED' ? 4000 : 12000;
+    const intervalMs = activeTicket && activeTicket.status !== 'RESOLVED' ? 5000 : 15000;
     const timer = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const history = await api.getChatSessionMessages(sessionId);
         if (history.active_ticket) {

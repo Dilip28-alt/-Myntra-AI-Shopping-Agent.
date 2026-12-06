@@ -7,9 +7,14 @@ Run locally with:
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError
+
+logger = logging.getLogger(__name__)
 
 from backend.app.api.admin import admin_router, support_router
 from backend.app.api.auth import router as auth_router
@@ -64,6 +69,25 @@ async def shopping_error_handler(_request: Request, exc: ShoppingAppError) -> JS
         content={
             "error_code": exc.error_code,
             "detail": exc.message,
+        },
+    )
+
+
+@app.exception_handler(OperationalError)
+async def database_unavailable_handler(_request: Request, exc: OperationalError) -> JSONResponse:
+    """
+    Handle transient PostgreSQL / Supabase DNS or network interruptions cleanly
+    with HTTP 503 instead of crashing with a full 500 stack trace.
+    """
+    logger.warning("Database connection temporarily unavailable: %s", exc.orig or exc)
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error_code": "DATABASE_UNAVAILABLE",
+            "detail": (
+                "Database is temporarily unreachable (check your internet/DNS connection to Supabase) "
+                "and try again in a few seconds."
+            ),
         },
     )
 
