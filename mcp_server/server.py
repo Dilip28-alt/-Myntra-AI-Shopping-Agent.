@@ -183,10 +183,25 @@ MCP_RESOURCES: list[dict[str, Any]] = [
 
 
 class MyntraMCPServer:
-    """JSON-RPC 2.0 MCP server handler bound to an authenticated server-side customer ID."""
+    """JSON-RPC 2.0 MCP server handler bound to an authenticated server-side customer context."""
 
     def __init__(self, customer_id: int | None = None) -> None:
-        self.customer_id = customer_id or int(os.getenv("MCP_CUSTOMER_ID", "1"))
+        self.customer_id = self._resolve_customer_id(customer_id)
+
+    @staticmethod
+    def _resolve_customer_id(explicit_id: int | None) -> int:
+        if explicit_id is not None:
+            return int(explicit_id)
+        env_email = os.getenv("MCP_CUSTOMER_EMAIL", "").strip().lower()
+        if env_email:
+            from sqlalchemy import func, select
+            from backend.app.models import Customer
+
+            with create_session() as db:
+                cust = db.scalar(select(Customer).where(func.lower(Customer.email) == env_email))
+                if cust is not None:
+                    return cust.customer_id
+        return int(os.getenv("MCP_CUSTOMER_ID", "1"))
 
     def handle_request(self, request: dict[str, Any]) -> dict[str, Any] | None:
         """Process a single JSON-RPC 2.0 MCP message and return a JSON-RPC response."""
@@ -200,11 +215,13 @@ class MyntraMCPServer:
 
         try:
             if method == "initialize":
+                client_proto = str(params.get("protocolVersion") or PROTOCOL_VERSION)
                 result = {
-                    "protocolVersion": PROTOCOL_VERSION,
+                    "protocolVersion": client_proto,
                     "capabilities": {
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
+                        "prompts": {"listChanged": False},
                     },
                     "serverInfo": SERVER_INFO,
                 }
@@ -221,6 +238,8 @@ class MyntraMCPServer:
                 result = {"resources": MCP_RESOURCES}
             elif method == "resources/read":
                 result = self._handle_resource_read(uri=params.get("uri", ""))
+            elif method == "prompts/list":
+                result = {"prompts": []}
             else:
                 return {
                     "jsonrpc": "2.0",
@@ -303,6 +322,12 @@ class MyntraMCPServer:
 
 def run_stdio_server() -> None:
     """Run the MCP server reading newline-delimited JSON-RPC messages from stdin."""
+    # Force UTF-8 on Windows so ₹ symbols and Unicode product names never fail stdio I/O
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
     server = MyntraMCPServer()
     for raw_line in sys.stdin:
         line = raw_line.strip()
