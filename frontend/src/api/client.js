@@ -6,7 +6,7 @@
  * - Never sends hardcoded `X-Customer-Id` or `X-Admin-Key` secrets from frontend code.
  */
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
 const TOKEN_STORAGE_KEY = 'myntra_ai_auth_token';
 
 export function getAuthToken() {

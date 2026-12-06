@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import logging
+import os
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -63,14 +64,21 @@ async def add_security_headers(request: Request, call_next):
         response.headers["Cache-Control"] = "no-store"
     return response
 
-# Allow the Vite React frontend (Day 3) to call FastAPI during local development
+# Allow local Vite dev + production Vercel frontend (APP_BASE_URL / CORS_ORIGINS / *.vercel.app)
+_cors_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",
+]
+for _extra in (os.getenv("APP_BASE_URL", ""), *os.getenv("CORS_ORIGINS", "").split(",")):
+    _cleaned = _extra.strip().rstrip("/")
+    if _cleaned and _cleaned not in _cors_origins:
+        _cors_origins.append(_cleaned)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-    ],
+    allow_origins=_cors_origins,
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

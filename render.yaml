@@ -7,15 +7,37 @@ services:
     startCommand: uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.4
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
       - key: DATABASE_URL
         sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
-      - key: ADMIN_API_KEY
+      - key: JWT_SECRET_KEY
         generateValue: true
+      - key: JWT_EXPIRE_MINUTES
+        value: "1440"
+      - key: INBOUND_EMAIL_WEBHOOK_SECRET
+        generateValue: true
+      - key: APP_BASE_URL
+        sync: false
       - key: EMAIL_MODE
-        value: log
-      - key: APP_ENV
-        value: production
+        value: smtp
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
