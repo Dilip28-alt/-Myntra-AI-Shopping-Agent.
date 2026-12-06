@@ -11,9 +11,10 @@ Capabilities:
 
 from __future__ import annotations
 
-from collections import Counter
-from datetime import datetime, timezone
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import json
 import logging
 import re
 import uuid
@@ -31,6 +32,7 @@ from backend.app.models import (
     VALID_RETURN_STATUSES,
     VALID_TICKET_PRIORITIES,
     VALID_TICKET_STATUSES,
+    AIUsageLog,
     ChatLog,
     ChatMessage,
     ChatSession,
@@ -40,6 +42,7 @@ from backend.app.models import (
     OrderItem,
     ReturnRequest,
     SupportTicket,
+    ToolExecutionLog,
 )
 from backend.app.schemas.chat import ChatMessageOut, ChatSessionHistoryOut
 from backend.app.services.email_service import (
@@ -51,6 +54,16 @@ from backend.app.utils.exceptions import AccessDeniedError, NotFoundError, Valid
 from backend.app.utils.security import mask_pii
 
 
+class AdminOrderItemOut(BaseModel):
+    product_id: int
+    product_name: str
+    brand: str
+    size: str
+    quantity: int
+    price: Decimal
+    line_total: Decimal
+
+
 class AdminOrderOut(BaseModel):
     order_id: int
     customer_id: int
@@ -60,6 +73,7 @@ class AdminOrderOut(BaseModel):
     total: Decimal
     delivery_address: str
     item_count: int
+    items: list[AdminOrderItemOut] = Field(default_factory=list)
     created_at: datetime
     delivered_at: datetime | None = None
 
@@ -134,7 +148,45 @@ class AdminAnalyticsOut(BaseModel):
     escalated_chats: int
     open_support_tickets: int
     total_emails_sent: int
+    total_tool_calls: int = 0
+    total_ai_tokens: int = 0
+    total_ai_cost_usd: Decimal = Decimal("0.00000000")
     top_tools_called: list[dict[str, Any]]
+
+
+class ToolExecutionLogOut(BaseModel):
+    exec_id: int
+    customer_id: int
+    customer_name: str
+    session_id: str | None = None
+    tool_name: str
+    tool_input_json: str
+    tool_output_json: str
+    execution_status: str
+    duration_ms: int
+    executed_at: datetime
+
+
+class DailyAnalyticsRowOut(BaseModel):
+    date: str
+    chats_count: int = 0
+    orders_count: int = 0
+    ai_orders_count: int = 0
+    returns_count: int = 0
+    handoffs_count: int = 0
+    tool_calls_count: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    ai_cost_usd: Decimal = Decimal("0.00000000")
+
+
+class DailyAnalyticsReportOut(BaseModel):
+    days: int
+    pricing_note: str
+    total_ai_tokens: int
+    total_ai_cost_usd: Decimal
+    daily: list[DailyAnalyticsRowOut] = Field(default_factory=list)
 
 
 class CreateSupportHandoffRequest(BaseModel):
@@ -291,6 +343,81 @@ def build_conversation_summary(
         last_ai = ai_msgs[-1][:140] + ("..." if len(ai_msgs[-1]) > 140 else "")
         parts.append(f"Last AI response: {last_ai}")
     return " ".join(parts)
+
+
+# Transparent per-1M-token USD pricing used to calculate actual AI cost from Gemini usage_metadata
+# (Gemini Flash-Lite tier: $0.075 / 1M input tokens, $0.30 / 1M output tokens;
+#  standard Gemini Flash tier: $0.15 / 1M input tokens, $0.60 / 1M output tokens)
+_FLASH_LITE_INPUT_PER_1M = Decimal("0.075")
+_FLASH_LITE_OUTPUT_PER_1M = Decimal("0.30")
+_FLASH_INPUT_PER_1M = Decimal("0.15")
+_FLASH_OUTPUT_PER_1M = Decimal("0.60")
+_ONE_MILLION = Decimal("1000000")
+
+
+def calculate_ai_cost_usd(model_name: str, prompt_tokens: int, completion_tokens: int) -> Decimal:
+    """Calculate actual USD cost from real Gemini token counts."""
+    lower = (model_name or "").lower()
+    if "lite" in lower:
+        in_rate, out_rate = _FLASH_LITE_INPUT_PER_1M, _FLASH_LITE_OUTPUT_PER_1M
+    else:
+        in_rate, out_rate = _FLASH_INPUT_PER_1M, _FLASH_OUTPUT_PER_1M
+    cost = (Decimal(max(0, prompt_tokens)) * in_rate + Decimal(max(0, completion_tokens)) * out_rate) / _ONE_MILLION
+    return cost.quantize(Decimal("0.00000001"))
+
+
+def log_tool_execution(
+    db: Session,
+    *,
+    customer_id: int,
+    session_id: str | None,
+    tool_name: str,
+    tool_input: dict[str, Any] | None,
+    tool_output: dict[str, Any] | None,
+    success: bool,
+    duration_ms: int = 0,
+) -> None:
+    """Persist a PII-masked JSON audit record for a single AI tool invocation."""
+    input_str = mask_pii(json.dumps(tool_input or {}, default=str, ensure_ascii=False))[:2000]
+    output_str = mask_pii(json.dumps(tool_output or {}, default=str, ensure_ascii=False))[:4000]
+    row = ToolExecutionLog(
+        customer_id=customer_id,
+        session_id=session_id,
+        tool_name=tool_name[:80],
+        tool_input_json=input_str,
+        tool_output_json=output_str,
+        execution_status="SUCCESS" if success else "ERROR",
+        duration_ms=max(0, int(duration_ms)),
+    )
+    db.add(row)
+    db.commit()
+
+
+def log_ai_usage(
+    db: Session,
+    *,
+    customer_id: int,
+    session_id: str | None,
+    model_name: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+) -> None:
+    """Persist real Gemini token usage and computed USD cost for daily cost analytics."""
+    p_tok = max(0, int(prompt_tokens))
+    c_tok = max(0, int(completion_tokens))
+    t_tok = p_tok + c_tok
+    cost = calculate_ai_cost_usd(model_name, p_tok, c_tok)
+    row = AIUsageLog(
+        customer_id=customer_id,
+        session_id=session_id,
+        model_name=(model_name or "gemini-3.5-flash-lite")[:80],
+        prompt_tokens=p_tok,
+        completion_tokens=c_tok,
+        total_tokens=t_tok,
+        estimated_cost_usd=cost,
+    )
+    db.add(row)
+    db.commit()
 
 
 def log_chat_turn(
@@ -452,10 +579,41 @@ def create_support_ticket_service(
     )
 
 
+def _serialize_admin_order(o: Order) -> AdminOrderOut:
+    items_out = [
+        AdminOrderItemOut(
+            product_id=i.product_id,
+            product_name=i.product.name if i.product else f"Product #{i.product_id}",
+            brand=i.product.brand if i.product else "Myntra",
+            size=i.size,
+            quantity=i.quantity,
+            price=Decimal(i.price),
+            line_total=Decimal(i.price) * i.quantity,
+        )
+        for i in o.items
+    ]
+    return AdminOrderOut(
+        order_id=o.order_id,
+        customer_id=o.customer_id,
+        customer_name=o.customer.name if o.customer else f"Customer #{o.customer_id}",
+        customer_email=o.customer.email if o.customer else "",
+        status=o.status,
+        total=Decimal(o.total),
+        delivery_address=o.delivery_address,
+        item_count=sum(i.quantity for i in o.items),
+        items=items_out,
+        created_at=o.created_at,
+        delivered_at=o.delivered_at,
+    )
+
+
 def list_admin_orders(db: Session, *, status: str | None = None, limit: int = 100) -> list[AdminOrderOut]:
     stmt = (
         select(Order)
-        .options(selectinload(Order.customer), selectinload(Order.items))
+        .options(
+            selectinload(Order.customer),
+            selectinload(Order.items).selectinload(OrderItem.product),
+        )
         .order_by(Order.created_at.desc(), Order.order_id.desc())
         .limit(limit)
     )
@@ -463,21 +621,7 @@ def list_admin_orders(db: Session, *, status: str | None = None, limit: int = 10
         stmt = stmt.where(Order.status == status.strip().upper())
 
     orders = db.scalars(stmt).all()
-    return [
-        AdminOrderOut(
-            order_id=o.order_id,
-            customer_id=o.customer_id,
-            customer_name=o.customer.name if o.customer else f"Customer #{o.customer_id}",
-            customer_email=o.customer.email if o.customer else "",
-            status=o.status,
-            total=Decimal(o.total),
-            delivery_address=o.delivery_address,
-            item_count=sum(i.quantity for i in o.items),
-            created_at=o.created_at,
-            delivered_at=o.delivered_at,
-        )
-        for o in orders
-    ]
+    return [_serialize_admin_order(o) for o in orders]
 
 
 def admin_update_order_status(db: Session, *, order_id: int, new_status: str) -> AdminOrderOut:
@@ -533,18 +677,7 @@ def admin_update_order_status(db: Session, *, order_id: int, new_status: str) ->
                 )
                 db.rollback()
 
-    return AdminOrderOut(
-        order_id=order.order_id,
-        customer_id=order.customer_id,
-        customer_name=order.customer.name if order.customer else f"Customer #{order.customer_id}",
-        customer_email=order.customer.email if order.customer else "",
-        status=order.status,
-        total=Decimal(order.total),
-        delivery_address=order.delivery_address,
-        item_count=sum(i.quantity for i in order.items),
-        created_at=order.created_at,
-        delivered_at=order.delivered_at,
-    )
+    return _serialize_admin_order(order)
 
 
 def list_admin_returns(db: Session, *, status: str | None = None, limit: int = 100) -> list[AdminReturnOut]:
@@ -896,12 +1029,21 @@ def get_admin_analytics(db: Session) -> AdminAnalyticsOut:
         or 0
     )
     total_emails = db.scalar(select(func.count(EmailNotification.notification_id))) or 0
+    total_tool_calls = db.scalar(select(func.count(ToolExecutionLog.exec_id))) or 0
+    total_ai_tokens = db.scalar(select(func.coalesce(func.sum(AIUsageLog.total_tokens), 0))) or 0
+    total_ai_cost_usd = db.scalar(
+        select(func.coalesce(func.sum(AIUsageLog.estimated_cost_usd), 0))
+    ) or Decimal("0.00000000")
 
     tool_counter: Counter[str] = Counter()
     for tool_csv in db.scalars(select(ChatLog.tools_called)).all():
         for name in (tool_csv or "").split(","):
             if name.strip():
                 tool_counter[name.strip()] += 1
+    if not tool_counter:
+        for t_name in db.scalars(select(ToolExecutionLog.tool_name)).all():
+            if t_name:
+                tool_counter[t_name] += 1
 
     top_tools = [{"tool": k, "count": v} for k, v in tool_counter.most_common(8)]
 
@@ -915,7 +1057,152 @@ def get_admin_analytics(db: Session) -> AdminAnalyticsOut:
         escalated_chats=escalated_chats,
         open_support_tickets=open_tickets,
         total_emails_sent=total_emails,
+        total_tool_calls=total_tool_calls,
+        total_ai_tokens=int(total_ai_tokens),
+        total_ai_cost_usd=Decimal(str(total_ai_cost_usd)),
         top_tools_called=top_tools,
+    )
+
+
+def list_admin_tool_logs(
+    db: Session,
+    *,
+    tool_name: str | None = None,
+    limit: int = 100,
+) -> list[ToolExecutionLogOut]:
+    """List detailed PII-masked AI tool executions (tool name, JSON input/output, status, timestamp)."""
+    stmt = (
+        select(ToolExecutionLog, Customer.name)
+        .join(Customer, ToolExecutionLog.customer_id == Customer.customer_id)
+        .order_by(ToolExecutionLog.executed_at.desc(), ToolExecutionLog.exec_id.desc())
+        .limit(limit)
+    )
+    if tool_name and tool_name.strip():
+        stmt = stmt.where(ToolExecutionLog.tool_name == tool_name.strip())
+
+    rows = db.execute(stmt).all()
+    return [
+        ToolExecutionLogOut(
+            exec_id=row.exec_id,
+            customer_id=row.customer_id,
+            customer_name=name,
+            session_id=row.session_id,
+            tool_name=row.tool_name,
+            tool_input_json=mask_pii(row.tool_input_json),
+            tool_output_json=mask_pii(row.tool_output_json),
+            execution_status=row.execution_status,
+            duration_ms=row.duration_ms,
+            executed_at=row.executed_at,
+        )
+        for row, name in rows
+    ]
+
+
+def get_admin_daily_analytics(db: Session, *, days: int = 14) -> DailyAnalyticsReportOut:
+    """
+    Compute real per-day operational & AI cost metrics over the last `days` calendar days (UTC):
+    - Chats/day (`chat_logs`)
+    - Total orders/day (`orders`) & AI-chat orders/day (`tool_execution_logs` / `chat_logs` place_order)
+    - Returns/day (`returns`)
+    - Human support handoffs/day (`support_tickets`)
+    - Actual Gemini tokens & USD AI cost/day (`ai_usage_logs`)
+    """
+    clamped_days = max(1, min(int(days), 90))
+    now_utc = datetime.now(timezone.utc)
+    start_dt = (now_utc - timedelta(days=clamped_days - 1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+
+    day_map: dict[str, dict[str, Any]] = {}
+    for offset in range(clamped_days):
+        d_str = (start_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
+        day_map[d_str] = {
+            "date": d_str,
+            "chats_count": 0,
+            "orders_count": 0,
+            "ai_orders_count": 0,
+            "returns_count": 0,
+            "handoffs_count": 0,
+            "tool_calls_count": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "ai_cost_usd": Decimal("0.00000000"),
+        }
+
+    def _day_key(dt: datetime | None) -> str | None:
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        key = dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        return key if key in day_map else None
+
+    for dt in db.scalars(select(ChatLog.created_at).where(ChatLog.created_at >= start_dt)).all():
+        k = _day_key(dt)
+        if k:
+            day_map[k]["chats_count"] += 1
+
+    for dt in db.scalars(select(Order.created_at).where(Order.created_at >= start_dt)).all():
+        k = _day_key(dt)
+        if k:
+            day_map[k]["orders_count"] += 1
+
+    for dt in db.scalars(select(ReturnRequest.created_at).where(ReturnRequest.created_at >= start_dt)).all():
+        k = _day_key(dt)
+        if k:
+            day_map[k]["returns_count"] += 1
+
+    for dt in db.scalars(select(SupportTicket.created_at).where(SupportTicket.created_at >= start_dt)).all():
+        k = _day_key(dt)
+        if k:
+            day_map[k]["handoffs_count"] += 1
+
+    tool_rows = db.execute(
+        select(
+            ToolExecutionLog.executed_at,
+            ToolExecutionLog.tool_name,
+            ToolExecutionLog.execution_status,
+        ).where(ToolExecutionLog.executed_at >= start_dt)
+    ).all()
+    for dt, t_name, t_status in tool_rows:
+        k = _day_key(dt)
+        if k:
+            day_map[k]["tool_calls_count"] += 1
+            if t_name == "place_order" and t_status == "SUCCESS":
+                day_map[k]["ai_orders_count"] += 1
+
+    total_tokens_sum = 0
+    total_cost_sum = Decimal("0.00000000")
+    usage_rows = db.execute(
+        select(
+            AIUsageLog.created_at,
+            AIUsageLog.prompt_tokens,
+            AIUsageLog.completion_tokens,
+            AIUsageLog.total_tokens,
+            AIUsageLog.estimated_cost_usd,
+        ).where(AIUsageLog.created_at >= start_dt)
+    ).all()
+    for dt, p_tok, c_tok, t_tok, cost in usage_rows:
+        k = _day_key(dt)
+        cost_dec = Decimal(str(cost or 0))
+        if k:
+            day_map[k]["prompt_tokens"] += int(p_tok or 0)
+            day_map[k]["completion_tokens"] += int(c_tok or 0)
+            day_map[k]["total_tokens"] += int(t_tok or 0)
+            day_map[k]["ai_cost_usd"] += cost_dec
+        total_tokens_sum += int(t_tok or 0)
+        total_cost_sum += cost_dec
+
+    ordered_rows = [
+        DailyAnalyticsRowOut(**day_map[k]) for k in sorted(day_map.keys(), reverse=True)
+    ]
+    return DailyAnalyticsReportOut(
+        days=clamped_days,
+        pricing_note="Calculated from actual Gemini usage_metadata tokens (Flash-Lite: $0.075/1M input, $0.30/1M output).",
+        total_ai_tokens=total_tokens_sum,
+        total_ai_cost_usd=total_cost_sum.quantize(Decimal("0.00000001")),
+        daily=ordered_rows,
     )
 
 

@@ -27,6 +27,8 @@ export default function AdminDashboard({ onError }) {
   const [toast, setToast] = useState(null);
 
   const [analytics, setAnalytics] = useState(null);
+  const [dailyAnalytics, setDailyAnalytics] = useState(null);
+  const [toolLogs, setToolLogs] = useState([]);
   const [orders, setOrders] = useState([]);
   const [statusFilter, setStatusFilter] = useState('');
   const [returns, setReturns] = useState([]);
@@ -49,8 +51,10 @@ export default function AdminDashboard({ onError }) {
   async function loadDashboard() {
     setLoading(true);
     try {
-      const [ana, ord, ret, cht, tkt, eml, inv, convs] = await Promise.all([
+      const [ana, daily, tlogs, ord, ret, cht, tkt, eml, inv, convs] = await Promise.all([
         api.admin.getAnalytics(),
+        api.admin.getDailyAnalytics(14).catch(() => null),
+        api.admin.getToolLogs().catch(() => []),
         api.admin.getOrders(statusFilter),
         api.admin.getReturns(),
         api.admin.getChats(),
@@ -60,6 +64,8 @@ export default function AdminDashboard({ onError }) {
         api.admin.getReturnConversations().catch(() => []),
       ]);
       setAnalytics(ana);
+      setDailyAnalytics(daily);
+      setToolLogs(tlogs);
       setOrders(ord);
       setReturns(ret);
       setChats(cht);
@@ -257,7 +263,11 @@ export default function AdminDashboard({ onError }) {
           <KpiCard label="Open Returns" value={`${analytics.open_returns} / ${analytics.total_returns}`} />
           <KpiCard label="Support Queue" value={analytics.open_support_tickets} accent="amber" />
           <KpiCard label="AI Chat Turns" value={analytics.total_chat_turns} />
-          <KpiCard label="Auto Emails" value={analytics.total_emails_sent} />
+          <KpiCard
+            label="AI Cost (USD)"
+            value={`$${Number(analytics.total_ai_cost_usd || 0).toFixed(5)}`}
+            accent="pink"
+          />
         </div>
       )}
 
@@ -267,6 +277,8 @@ export default function AdminDashboard({ onError }) {
           { id: 'orders', label: `Orders (${orders.length})`, icon: Package },
           { id: 'returns', label: `Returns (${returns.length})`, icon: RotateCcw },
           { id: 'chats', label: `AI Chat Monitor (${chats.length})`, icon: MessageSquare },
+          { id: 'tools', label: `Tool Logs (${toolLogs.length})`, icon: Wrench },
+          { id: 'analytics', label: 'Daily Analytics & Cost', icon: BarChart3 },
           { id: 'support', label: `Human Support (${tickets.length})`, icon: Headphones },
           { id: 'emails', label: `Email Log (${emails.length})`, icon: Mail },
           { id: 'invites', label: `Admin Invites (${invitations.length})`, icon: KeyRound },
@@ -317,22 +329,44 @@ export default function AdminDashboard({ onError }) {
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-myntra-border bg-myntra-surface/60 text-[11px] uppercase text-myntra-muted">
                   <tr>
-                    <th className="px-3 py-2.5">Order</th>
+                    <th className="px-3 py-2.5">Order &amp; Date</th>
                     <th className="px-3 py-2.5">Customer</th>
-                    <th className="px-3 py-2.5">Items</th>
+                    <th className="px-3 py-2.5">Ordered Items</th>
                     <th className="px-3 py-2.5">Total</th>
-                    <th className="px-3 py-2.5">Status (Auto-Emails on Ship/Deliver)</th>
+                    <th className="px-3 py-2.5">Status (Auto-Emails on Ship/Deliver/Cancel)</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-myntra-border">
                   {orders.map((o) => (
-                    <tr key={o.order_id} className="hover:bg-myntra-surface/40">
-                      <td className="px-3 py-2.5 font-extrabold text-myntra-ink">#{o.order_id}</td>
+                    <tr key={o.order_id} className="align-top hover:bg-myntra-surface/40">
+                      <td className="px-3 py-2.5">
+                        <p className="font-extrabold text-myntra-ink">#{o.order_id}</p>
+                        <p className="text-[10px] text-myntra-muted">
+                          {new Date(o.created_at).toLocaleString('en-IN')}
+                        </p>
+                      </td>
                       <td className="px-3 py-2.5">
                         <p className="font-bold text-myntra-ink">{o.customer_name}</p>
                         <p className="text-[11px] text-myntra-muted">{o.customer_email}</p>
                       </td>
-                      <td className="px-3 py-2.5">{o.item_count} item(s)</td>
+                      <td className="px-3 py-2.5">
+                        {o.items && o.items.length > 0 ? (
+                          <ul className="space-y-0.5 text-[11px]">
+                            {o.items.map((it, idx) => (
+                              <li key={`${o.order_id}-${it.product_id}-${idx}`}>
+                                <span className="font-semibold text-myntra-ink">
+                                  {it.brand} {it.product_name}
+                                </span>{' '}
+                                <span className="text-myntra-muted">
+                                  (Size {it.size} × {it.quantity} • {formatINR(it.price)})
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <span>{o.item_count} item(s)</span>
+                        )}
+                      </td>
                       <td className="px-3 py-2.5 font-extrabold">{formatINR(o.total)}</td>
                       <td className="px-3 py-2.5">
                         <select
@@ -365,6 +399,7 @@ export default function AdminDashboard({ onError }) {
                   <tr>
                     <th className="px-3 py-2.5">Return</th>
                     <th className="px-3 py-2.5">Order</th>
+                    <th className="px-3 py-2.5">Return Date</th>
                     <th className="px-3 py-2.5">Customer</th>
                     <th className="px-3 py-2.5">Reason</th>
                     <th className="px-3 py-2.5">Refund Amt</th>
@@ -376,6 +411,9 @@ export default function AdminDashboard({ onError }) {
                     <tr key={r.return_id} className="hover:bg-myntra-surface/40">
                       <td className="px-3 py-2.5 font-extrabold">#{r.return_id}</td>
                       <td className="px-3 py-2.5 font-bold">#{r.order_id}</td>
+                      <td className="px-3 py-2.5 text-[11px] text-myntra-muted">
+                        {new Date(r.created_at).toLocaleString('en-IN')}
+                      </td>
                       <td className="px-3 py-2.5">{r.customer_name}</td>
                       <td className="max-w-xs px-3 py-2.5 text-myntra-muted">{r.reason}</td>
                       <td className="px-3 py-2.5 font-extrabold">{formatINR(r.order_total)}</td>
@@ -463,6 +501,133 @@ export default function AdminDashboard({ onError }) {
                 </div>
               ))
             )}
+          </div>
+        )}
+
+        {/* 3B. DETAILED AI TOOL EXECUTION LOGS */}
+        {section === 'tools' && (
+          <div className="space-y-3 p-4">
+            <div>
+              <h3 className="text-sm font-extrabold text-myntra-ink">
+                AI Tool Execution Audit Log (PII-Masked Input &amp; Output JSON)
+              </h3>
+              <p className="text-[11px] text-myntra-muted">
+                Every backend tool executed by the AI agent is recorded with arguments, result payload, latency, and status.
+              </p>
+            </div>
+            {toolLogs.length === 0 ? (
+              <p className="py-8 text-center text-xs text-myntra-muted">
+                No tool executions logged yet. Chat with the AI assistant to search products or check orders!
+              </p>
+            ) : (
+              toolLogs.map((tl) => (
+                <div key={tl.exec_id} className="rounded-xl border border-myntra-border p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 rounded-md bg-myntra-blush px-2 py-0.5 font-mono text-[11px] font-bold text-myntra-pink">
+                        <Wrench className="h-3 w-3" />
+                        {tl.tool_name}
+                      </span>
+                      <span className="font-bold text-myntra-ink">{tl.customer_name}</span>
+                      <span className="text-[11px] text-myntra-muted">{tl.duration_ms} ms</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                          tl.execution_status === 'SUCCESS'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-red-100 text-red-800'
+                        }`}
+                      >
+                        {tl.execution_status}
+                      </span>
+                      <span className="text-[11px] text-myntra-muted">
+                        {new Date(tl.executed_at).toLocaleString('en-IN')}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div>
+                      <p className="mb-1 text-[10px] font-extrabold uppercase text-myntra-muted">Input JSON</p>
+                      <pre className="max-h-32 overflow-auto rounded-lg bg-myntra-surface/70 p-2 font-mono text-[10px] text-myntra-ink">
+                        {tl.tool_input_json}
+                      </pre>
+                    </div>
+                    <div>
+                      <p className="mb-1 text-[10px] font-extrabold uppercase text-myntra-muted">Output JSON</p>
+                      <pre className="max-h-32 overflow-auto rounded-lg bg-myntra-surface/70 p-2 font-mono text-[10px] text-myntra-ink">
+                        {tl.tool_output_json}
+                      </pre>
+                    </div>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* 3C. DAILY ANALYTICS & ACTUAL AI COST */}
+        {section === 'analytics' && (
+          <div className="space-y-4 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-myntra-ink">
+                  Daily Operational Metrics &amp; Actual Gemini AI Cost (Last 14 Days)
+                </h3>
+                <p className="text-[11px] text-myntra-muted">
+                  {dailyAnalytics?.pricing_note ||
+                    'Calculated from real Gemini usage_metadata token counts recorded per chat turn.'}
+                </p>
+              </div>
+              {dailyAnalytics && (
+                <div className="flex flex-wrap gap-2 text-xs">
+                  <span className="rounded-lg bg-myntra-surface px-3 py-1.5 font-bold text-myntra-ink">
+                    14d Tokens: {Number(dailyAnalytics.total_ai_tokens || 0).toLocaleString('en-IN')}
+                  </span>
+                  <span className="rounded-lg bg-myntra-blush px-3 py-1.5 font-extrabold text-myntra-pink">
+                    14d AI Cost: ${Number(dailyAnalytics.total_ai_cost_usd || 0).toFixed(6)} USD
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-myntra-border bg-myntra-surface/60 text-[11px] uppercase text-myntra-muted">
+                  <tr>
+                    <th className="px-3 py-2.5">Date (UTC)</th>
+                    <th className="px-3 py-2.5">Chats</th>
+                    <th className="px-3 py-2.5">Orders (AI)</th>
+                    <th className="px-3 py-2.5">Returns</th>
+                    <th className="px-3 py-2.5">Handoffs</th>
+                    <th className="px-3 py-2.5">Tool Calls</th>
+                    <th className="px-3 py-2.5">Gemini Tokens</th>
+                    <th className="px-3 py-2.5">Actual AI Cost (USD)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-myntra-border">
+                  {(dailyAnalytics?.daily || []).map((row) => (
+                    <tr key={row.date} className="hover:bg-myntra-surface/40">
+                      <td className="px-3 py-2 font-mono font-bold text-myntra-ink">{row.date}</td>
+                      <td className="px-3 py-2">{row.chats_count}</td>
+                      <td className="px-3 py-2">
+                        <span className="font-bold">{row.orders_count}</span>{' '}
+                        <span className="text-[11px] text-myntra-muted">({row.ai_orders_count} via AI)</span>
+                      </td>
+                      <td className="px-3 py-2">{row.returns_count}</td>
+                      <td className="px-3 py-2">{row.handoffs_count}</td>
+                      <td className="px-3 py-2">{row.tool_calls_count}</td>
+                      <td className="px-3 py-2 font-mono">
+                        {Number(row.total_tokens || 0).toLocaleString('en-IN')}
+                      </td>
+                      <td className="px-3 py-2 font-mono font-bold text-myntra-pink">
+                        ${Number(row.ai_cost_usd || 0).toFixed(6)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
 

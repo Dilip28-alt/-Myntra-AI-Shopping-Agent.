@@ -441,6 +441,10 @@ class LLMTurnResult:
     text: str
     tool_calls: list[LLMToolCall] = field(default_factory=list)
     raw_model_content: Any = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    model_name: str = ""
 
 
 class ShoppingLLMClient(Protocol):
@@ -536,10 +540,19 @@ class GeminiShoppingClient:
                 if getattr(part, "text", None):
                     text_parts.append(part.text)
 
+        usage = getattr(response, "usage_metadata", None)
+        prompt_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
+        completion_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
+        total_tokens = int(getattr(usage, "total_token_count", 0) or (prompt_tokens + completion_tokens))
+
         return LLMTurnResult(
             text="\n".join(text_parts).strip(),
             tool_calls=extracted_calls,
             raw_model_content=raw_content,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            model_name=self.model,
         )
 
 
@@ -761,12 +774,19 @@ class ShoppingAgentService:
         final_reply = ""
 
         # Step 3: Bounded Gemini <-> Backend Tool Calling Loop
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        used_model_name = get_settings().gemini_model
         for _round in range(MAX_TOOL_ROUNDS):
             turn = llm.generate(
                 contents=working_contents,
                 system_instruction=system_prompt,
                 tools=self._tools,
             )
+            total_prompt_tokens += int(getattr(turn, "prompt_tokens", 0) or 0)
+            total_completion_tokens += int(getattr(turn, "completion_tokens", 0) or 0)
+            if getattr(turn, "model_name", ""):
+                used_model_name = turn.model_name
 
             if turn.raw_model_content is not None:
                 working_contents.append(turn.raw_model_content)
@@ -784,7 +804,27 @@ class ShoppingAgentService:
             response_parts: list[types.Part] = []
             for call in turn.tool_calls:
                 tool_calls_made.append(call.name)
+                t0 = time.perf_counter()
                 tool_result = execute_tool(tool_ctx, call.name, call.args)
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+
+                # Phase 6: Persist PII-masked tool input/output audit log
+                try:
+                    from backend.app.services.admin_service import log_tool_execution
+
+                    log_tool_execution(
+                        ctx.db,
+                        customer_id=ctx.customer_id,
+                        session_id=session.session_id,
+                        tool_name=call.name,
+                        tool_input=call.args,
+                        tool_output=tool_result,
+                        success=bool(tool_result.get("ok")),
+                        duration_ms=elapsed_ms,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to persist tool execution log: %s", exc)
+                    ctx.db.rollback()
 
                 # Capture verified PostgreSQL payloads for UI rendering & session context
                 if tool_result.get("ok"):
@@ -872,9 +912,13 @@ class ShoppingAgentService:
         if len(session.history) > MAX_HISTORY_TURNS:
             session.history = session.history[-MAX_HISTORY_TURNS:]
 
-        # Phase 5: Persist AI reply into `chat_messages` + Day 6 `chat_logs`
+        # Phase 5 & 6: Persist AI reply into `chat_messages`, `chat_logs`, and `ai_usage_logs`
         try:
-            from backend.app.services.admin_service import append_chat_message, log_chat_turn
+            from backend.app.services.admin_service import (
+                append_chat_message,
+                log_ai_usage,
+                log_chat_turn,
+            )
 
             append_chat_message(
                 ctx.db,
@@ -895,8 +939,17 @@ class ShoppingAgentService:
                 tool_calls_made=tool_calls_made,
                 escalated_to_human=escalated,
             )
+            if total_prompt_tokens > 0 or total_completion_tokens > 0:
+                log_ai_usage(
+                    ctx.db,
+                    customer_id=ctx.customer_id,
+                    session_id=session.session_id,
+                    model_name=used_model_name,
+                    prompt_tokens=total_prompt_tokens,
+                    completion_tokens=total_completion_tokens,
+                )
         except Exception as exc:
-            logger.warning("Failed to persist chat log/message: %s", exc)
+            logger.warning("Failed to persist chat/usage log: %s", exc)
             ctx.db.rollback()
 
         return ChatResponse(

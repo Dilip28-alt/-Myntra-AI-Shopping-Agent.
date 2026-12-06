@@ -15,6 +15,7 @@ Phase 5 Upgrade (Requirement D — Human Handoff):
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 
 from sqlalchemy import (
     Boolean,
@@ -23,6 +24,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
     func,
@@ -199,4 +201,71 @@ class ChatMessage(Base):
         Index("idx_chat_messages_customer_id", "customer_id"),
         Index("idx_chat_messages_ticket_id", "ticket_id"),
         Index("idx_chat_messages_created_at", "created_at"),
+    )
+
+
+class ToolExecutionLog(Base):
+    """Phase 6 (Requirement E): Detailed PII-masked audit log of every AI tool call."""
+
+    __tablename__ = "tool_execution_logs"
+
+    exec_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    customer_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("customers.customer_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    session_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    tool_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    tool_input_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    tool_output_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    execution_status: Mapped[str] = mapped_column(String(20), nullable=False, default="SUCCESS")
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    executed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "execution_status IN ('SUCCESS', 'ERROR')",
+            name="ck_tool_execution_logs_valid_status",
+        ),
+        Index("idx_tool_exec_logs_customer_id", "customer_id"),
+        Index("idx_tool_exec_logs_tool_name", "tool_name"),
+        Index("idx_tool_exec_logs_executed_at", "executed_at"),
+    )
+
+
+class AIUsageLog(Base):
+    """Phase 6 (Requirement E): Actual Gemini token usage & calculated USD cost per turn."""
+
+    __tablename__ = "ai_usage_logs"
+
+    usage_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    customer_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("customers.customer_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    session_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    model_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    estimated_cost_usd: Mapped[Decimal] = mapped_column(
+        Numeric(12, 8),
+        nullable=False,
+        default=Decimal("0.00000000"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        Index("idx_ai_usage_logs_customer_id", "customer_id"),
+        Index("idx_ai_usage_logs_created_at", "created_at"),
     )

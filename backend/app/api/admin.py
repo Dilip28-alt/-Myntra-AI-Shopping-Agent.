@@ -30,8 +30,10 @@ from backend.app.services.admin_service import (
     AdminTicketReplyRequest,
     ChatLogOut,
     CreateSupportHandoffRequest,
+    DailyAnalyticsReportOut,
     SupportTicketDetailOut,
     SupportTicketOut,
+    ToolExecutionLogOut,
     UpdateOrderStatusRequest,
     UpdateReturnStatusRequest,
     UpdateSupportTicketRequest,
@@ -41,11 +43,13 @@ from backend.app.services.admin_service import (
     admin_update_support_ticket,
     create_support_ticket_service,
     get_admin_analytics,
+    get_admin_daily_analytics,
     get_admin_support_ticket_detail,
     list_admin_chat_logs,
     list_admin_orders,
     list_admin_returns,
     list_admin_support_tickets,
+    list_admin_tool_logs,
     list_all_notifications_admin,
 )
 from backend.app.services.auth_service import (
@@ -94,6 +98,33 @@ def customer_support_handoff(
 )
 def admin_analytics_endpoint(db: Session = Depends(get_db)) -> AdminAnalyticsOut:
     return get_admin_analytics(db)
+
+
+@admin_router.get(
+    "/analytics/daily",
+    response_model=DailyAnalyticsReportOut,
+    dependencies=[Depends(require_admin_user)],
+    summary="Get daily breakdown of chats, orders, returns, handoffs, and actual Gemini AI cost",
+)
+def admin_daily_analytics_endpoint(
+    days: int = Query(default=14, ge=1, le=90),
+    db: Session = Depends(get_db),
+) -> DailyAnalyticsReportOut:
+    return get_admin_daily_analytics(db, days=days)
+
+
+@admin_router.get(
+    "/tool-logs",
+    response_model=list[ToolExecutionLogOut],
+    dependencies=[Depends(require_admin_user)],
+    summary="Inspect detailed PII-masked AI tool execution logs (input JSON, output JSON, status, timestamp)",
+)
+def admin_tool_logs_endpoint(
+    tool_name: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=300),
+    db: Session = Depends(get_db),
+) -> list[ToolExecutionLogOut]:
+    return list_admin_tool_logs(db, tool_name=tool_name, limit=limit)
 
 
 @admin_router.get(

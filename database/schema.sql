@@ -349,3 +349,38 @@ CREATE TABLE IF NOT EXISTS email_return_conversations (
 
 CREATE INDEX IF NOT EXISTS idx_email_return_conv_customer_order ON email_return_conversations (customer_id, order_id);
 CREATE INDEX IF NOT EXISTS idx_email_return_conv_state ON email_return_conversations (state);
+
+-- 19. TOOL EXECUTION LOGS (Phase 6: Detailed PII-masked JSON input/output audit log)
+CREATE TABLE IF NOT EXISTS tool_execution_logs (
+    exec_id          SERIAL PRIMARY KEY,
+    customer_id      INTEGER      NOT NULL REFERENCES customers (customer_id) ON DELETE CASCADE,
+    session_id       VARCHAR(100),
+    tool_name        VARCHAR(80)  NOT NULL,
+    tool_input_json  TEXT         NOT NULL DEFAULT '{}',
+    tool_output_json TEXT         NOT NULL DEFAULT '{}',
+    execution_status VARCHAR(20)  NOT NULL DEFAULT 'SUCCESS',
+    duration_ms      INTEGER      NOT NULL DEFAULT 0,
+    executed_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT ck_tool_execution_logs_valid_status CHECK (execution_status IN ('SUCCESS', 'ERROR'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_exec_logs_customer_id ON tool_execution_logs (customer_id);
+CREATE INDEX IF NOT EXISTS idx_tool_exec_logs_tool_name ON tool_execution_logs (tool_name);
+CREATE INDEX IF NOT EXISTS idx_tool_exec_logs_executed_at ON tool_execution_logs (executed_at);
+
+-- 20. AI USAGE LOGS (Phase 6: Actual Gemini token usage & calculated USD cost per day)
+CREATE TABLE IF NOT EXISTS ai_usage_logs (
+    usage_id           SERIAL PRIMARY KEY,
+    customer_id        INTEGER        NOT NULL REFERENCES customers (customer_id) ON DELETE CASCADE,
+    session_id         VARCHAR(100),
+    model_name         VARCHAR(80)    NOT NULL,
+    prompt_tokens      INTEGER        NOT NULL DEFAULT 0,
+    completion_tokens  INTEGER        NOT NULL DEFAULT 0,
+    total_tokens       INTEGER        NOT NULL DEFAULT 0,
+    estimated_cost_usd NUMERIC(12, 8) NOT NULL DEFAULT 0,
+    created_at         TIMESTAMPTZ    NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_usage_logs_customer_id ON ai_usage_logs (customer_id);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_logs_created_at ON ai_usage_logs (created_at);

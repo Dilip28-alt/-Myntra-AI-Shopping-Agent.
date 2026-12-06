@@ -32,10 +32,12 @@ from backend.app.models.support import (
     VALID_MESSAGE_SENDER_ROLES,
     VALID_TICKET_PRIORITIES,
     VALID_TICKET_STATUSES,
+    AIUsageLog,
     ChatLog,
     ChatMessage,
     ChatSession,
     SupportTicket,
+    ToolExecutionLog,
 )
 
 __all__ = [
@@ -55,6 +57,8 @@ __all__ = [
     "ChatSession",
     "ChatMessage",
     "SupportTicket",
+    "ToolExecutionLog",
+    "AIUsageLog",
     "AdminInvitationCode",
     "AuthSession",
     "VALID_USER_ROLES",

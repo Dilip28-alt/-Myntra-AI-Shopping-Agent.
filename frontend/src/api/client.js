@@ -159,6 +159,9 @@ export const api = {
   // Admin Dashboard APIs (authenticated strictly via ADMIN Bearer JWT)
   admin: {
     getAnalytics: () => request('/api/admin/analytics'),
+    getDailyAnalytics: (days = 14) => request(`/api/admin/analytics/daily?days=${days}`),
+    getToolLogs: (toolName = '') =>
+      request(`/api/admin/tool-logs${toolName ? `?tool_name=${encodeURIComponent(toolName)}` : ''}`),
     getOrders: (status = '') =>
       request(`/api/admin/orders${status ? `?status=${encodeURIComponent(status)}` : ''}`),
     updateOrderStatus: (orderId, status) =>
