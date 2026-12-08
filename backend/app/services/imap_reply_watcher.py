@@ -67,22 +67,31 @@ def _extract_plain_text_body(msg: Message) -> str:
     return payload.decode(charset, errors="replace")
 
 
-def sync_gmail_inbound_replies(db: Session, *, max_messages: int = 20) -> dict[str, Any]:
+def _resolve_imap_host() -> str:
+    settings = get_settings()
+    if "gmail" in (settings.smtp_host or "").lower() or (settings.smtp_user or "").lower().endswith("@gmail.com"):
+        return "imap.gmail.com"
+    return (settings.smtp_host or "").strip()
+
+
+def sync_gmail_inbound_replies(db: Session, *, max_messages: int = 15) -> dict[str, Any]:
     """
-    Poll Gmail INBOX via IMAP SSL for unread customer replies (`Re:` / `[Ref: MYN-...]` / `Order #`)
+    Poll Gmail INBOX via IMAP SSL for recent customer replies (`Re:` / `[Ref: MYN-...]` / `Order #`)
     and feed them into the Phase 4 two-step return workflow.
+    Works with `EMAIL_MODE=smtp`, `resend`, or `brevo` as long as `SMTP_USER` and `SMTP_PASSWORD`
+    are configured (IMAP port 993 is open even on Render Free Tier).
     """
     settings = get_settings()
-    if settings.email_mode != "smtp" or not settings.smtp_user or not settings.smtp_password:
+    if settings.email_mode not in ("smtp", "resend", "brevo") or not settings.smtp_user or not settings.smtp_password:
         return {
             "synced": False,
             "checked": 0,
             "processed": 0,
             "results": [],
-            "detail": "Gmail IMAP sync requires EMAIL_MODE=smtp with SMTP_USER and SMTP_PASSWORD.",
+            "detail": "Gmail IMAP sync requires SMTP_USER and SMTP_PASSWORD with EMAIL_MODE=smtp, resend, or brevo.",
         }
 
-    imap_host = "imap.gmail.com" if "gmail" in (settings.smtp_host or "").lower() else settings.smtp_host
+    imap_host = _resolve_imap_host()
     if not imap_host:
         return {"synced": False, "checked": 0, "processed": 0, "results": [], "detail": "No IMAP host configured."}
 
@@ -93,14 +102,14 @@ def sync_gmail_inbound_replies(db: Session, *, max_messages: int = 20) -> dict[s
         with imaplib.IMAP4_SSL(imap_host, 993, timeout=15) as mail:
             mail.login(settings.smtp_user, settings.smtp_password)
             mail.select("INBOX")
-            status, data = mail.search(None, "UNSEEN")
+            status, data = mail.search(None, "ALL")
             if status != "OK" or not data or not data[0]:
-                return {"synced": True, "checked": 0, "processed": 0, "results": [], "detail": "No new unread replies."}
+                return {"synced": True, "checked": 0, "processed": 0, "results": [], "detail": "Inbox is empty."}
 
             msg_ids = data[0].split()[-max_messages:]
             for uid in msg_ids:
                 checked += 1
-                fetch_status, msg_data = mail.fetch(uid, "(RFC822)")
+                fetch_status, msg_data = mail.fetch(uid, "(BODY.PEEK[])")
                 if fetch_status != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
                     continue
 
@@ -116,6 +125,11 @@ def sync_gmail_inbound_replies(db: Session, *, max_messages: int = 20) -> dict[s
 
                 is_reply_subject = subject.lower().startswith("re:") or subject.lower().startswith("fwd:")
                 if auto_header and not is_reply_subject:
+                    continue
+                if "onboarding@resend.dev" in from_header.lower() and not is_reply_subject:
+                    continue
+                if not is_reply_subject:
+                    # Only treat explicit replies to order emails as inbound return messages
                     continue
 
                 body = _extract_plain_text_body(parsed)
@@ -177,14 +191,14 @@ def _imap_background_loop(interval_seconds: int = 20) -> None:
 
 
 def start_imap_watcher_if_configured() -> None:
-    """Start the background Gmail IMAP listener once when Gmail SMTP mode is active."""
+    """Start the background Gmail IMAP listener once when Gmail credentials are configured."""
     global _watcher_thread
     if os.getenv("PYTEST_CURRENT_TEST"):
         return
     settings = get_settings()
     if (
-        settings.email_mode != "smtp"
-        or "gmail" not in (settings.smtp_host or "").lower()
+        settings.email_mode not in ("smtp", "resend", "brevo")
+        or not _resolve_imap_host()
         or not settings.smtp_user
         or not settings.smtp_password
     ):

@@ -68,7 +68,7 @@ def build_order_reply_to(order_id: int, customer_id: int) -> str | None:
     if settings.email_reply_to_domain:
         domain = settings.email_reply_to_domain.strip().lstrip("@")
         return f"reply+{tag}@{domain}"
-    if settings.email_mode == "smtp" and settings.smtp_user:
+    if settings.smtp_user:
         return settings.smtp_user
     return None
 

@@ -871,7 +871,18 @@ def process_two_step_inbound_email(
 
     if extracted_tag is not None:
         tag_order_id, raw_tag = extracted_tag
-        if not verify_order_correlation_tag(raw_tag, tag_order_id, customer.customer_id):
+        tag_valid = verify_order_correlation_tag(raw_tag, tag_order_id, customer.customer_id)
+        if not tag_valid:
+            # Also accept a tag previously issued & recorded in PostgreSQL for this exact (order_id, customer_id)
+            recorded_match = db.scalar(
+                select(EmailNotification.notification_id).where(
+                    EmailNotification.order_id == tag_order_id,
+                    EmailNotification.customer_id == customer.customer_id,
+                    func.lower(EmailNotification.correlation_tag) == raw_tag.lower(),
+                )
+            )
+            tag_valid = recorded_match is not None
+        if not tag_valid:
             # Cross-customer or forged correlation tag -> reject immediately without leaking info!
             _finish_event("REJECTED", tag=raw_tag)
             rendered = render_return_rejected_email(
